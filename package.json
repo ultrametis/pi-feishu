@@ -1,0 +1,47 @@
+{
+  "name": "pi-feishu",
+  "version": "0.1.0",
+  "description": "把 Pi 编程智能体接入飞书的机器人网关：一条链接创建机器人、交互式卡片菜单、多会话、流式输出、工作目录与默认模型管理。",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "pi-feishu": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "keywords": [
+    "pi",
+    "feishu",
+    "lark",
+    "bot",
+    "coding-agent"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/postbuild.mjs",
+    "dev": "tsx src/cli.ts",
+    "start": "node dist/cli.js start",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:real": "vitest run test/real-pi.integration.test.ts"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "^1.79.0",
+    "cross-spawn": "^7.1.2",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "devDependencies": {
+    "@types/cross-spawn": "^6.0.6",
+    "@types/node": "^22.19.19",
+    "@types/qrcode-terminal": "^0.12.2",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}
