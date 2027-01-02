@@ -89,17 +89,42 @@ export async function fetchBotInfo(appId: string, appSecret: string, domain: Fei
   return { name: bot.app_name, openId: bot.open_id };
 }
 
-export function openInBrowser(url: string): void {
+/** Whether the environment likely has a desktop browser to open URLs in. */
+export function canOpenBrowser(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (platform !== "linux") return true;
+  // Headless Linux (SSH sessions, servers, containers) has no display server; xdg-open would fail.
+  return Boolean(env.DISPLAY || env.WAYLAND_DISPLAY);
+}
+
+export interface OpenInBrowserDeps {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+  spawn?: typeof spawn;
+}
+
+export function openInBrowser(url: string, deps: OpenInBrowserDeps = {}): boolean {
+  const platform = deps.platform ?? process.platform;
+  const env = deps.env ?? process.env;
+  if (!canOpenBrowser(platform, env)) return false;
+  const run = deps.spawn ?? spawn;
   try {
-    if (process.platform === "win32") {
-      spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true }).unref();
-    } else if (process.platform === "darwin") {
-      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
-    } else {
-      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
-    }
+    const child =
+      platform === "win32"
+        ? run("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true })
+        : platform === "darwin"
+          ? run("open", [url], { detached: true, stdio: "ignore" })
+          : run("xdg-open", [url], { detached: true, stdio: "ignore" });
+    // Spawn failures (missing/unexecutable xdg-open, no browser, ...) arrive asynchronously
+    // as an 'error' event; without a listener Node raises uncaughtException and crashes Pi.
+    child.on("error", () => {});
+    child.unref();
+    return true;
   } catch {
     // Opening a browser is best-effort; the URL is always printed.
+    return false;
   }
 }
 
@@ -158,7 +183,10 @@ export async function runSetup(options: SetupOptions, deps: SetupDependencies): 
             deps.qr(info.url);
             print("");
           }
-          if (options.openBrowser) (deps.openUrl ?? openInBrowser)(info.url);
+          if (options.openBrowser) {
+            if (deps.openUrl) deps.openUrl(info.url);
+            else if (!openInBrowser(info.url)) print("ℹ️ 当前环境无法自动打开浏览器，请复制上面的链接到飞书或浏览器中打开。");
+          }
         },
         onStatusChange: (info) => {
           if (info.status === "slow_down") print("⏳ 正在等待你在飞书页面确认…");

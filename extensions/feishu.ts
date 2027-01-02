@@ -9,7 +9,7 @@ import fs from "node:fs";
 import { ConfigStore, resolveHomeDir, type FeishuDomain, type PiFeishuConfig } from "../src/config.js";
 import { PiFeishuHost, type HostSnapshot } from "../src/feishu/extension-host.js";
 import { gatewayLockPath } from "../src/feishu/gateway-lock.js";
-import { botLink, openInBrowser, runSetup } from "../src/feishu/onboarding.js";
+import { botLink, canOpenBrowser, openInBrowser, runSetup } from "../src/feishu/onboarding.js";
 import { errorMessage } from "../src/util/text.js";
 
 interface UiLike {
@@ -277,8 +277,8 @@ function handleOpen(ctx: ContextLike): void {
     return;
   }
   const url = botLink(config.appId, config.domain);
-  openInBrowser(url);
-  notify(ctx, `已在浏览器中打开机器人对话：${url}`, "info");
+  const opened = openInBrowser(url);
+  notify(ctx, opened ? `已在浏览器中打开机器人对话：${url}` : `当前环境无法自动打开浏览器，请手动访问：${url}`, "info");
 }
 
 function handleLogs(ctx: ContextLike, rest: string[]): void {
@@ -401,7 +401,16 @@ function handleSetup(ctx: ContextLike, rest: string[]): void {
     }
   };
 
-  notify(ctx, parsed.appId ? "正在校验手动填写的飞书应用凭据…" : "正在生成飞书机器人创建链接，并会在浏览器中打开授权页…", "info");
+  const willOpen = !parsed.noOpen && canOpenBrowser();
+  notify(
+    ctx,
+    parsed.appId
+      ? "正在校验手动填写的飞书应用凭据…"
+      : willOpen
+        ? "正在生成飞书机器人创建链接，并会在浏览器中打开授权页…"
+        : "正在生成飞书机器人创建链接…",
+    "info",
+  );
 
   const homeDir = resolveHomeDir();
   const currentCtx = getState().ctx ?? ctx;

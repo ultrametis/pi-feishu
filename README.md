@@ -393,6 +393,7 @@ pi-feishu doctor
 | 现象 | 排查 |
 | --- | --- |
 | `setup` 链接过期 / 拒绝授权 | 重新运行 `pi-feishu setup`；已有配置时会提示先备份或加 `--force` |
+| SSH / 无图形界面的 Linux 服务器上 `/feishu setup` 报 `spawn xdg-open EACCES` | 无 `DISPLAY` / `WAYLAND_DISPLAY` 时已自动跳过调用 `xdg-open`，直接复制打印出的创建链接到本地飞书或浏览器打开；也可用 `/feishu setup --no-open` 显式关闭自动开浏览器 |
 | `start` 报启动失败 | 检查 App ID/Secret、应用是否启用「长连接」事件订阅、网络能否访问 `open.feishu.cn`（Lark 为 `open.larksuite.com`） |
 | 飞书里发消息没反应 | 是否已发布应用且你在可用范围；群聊是否 `@机器人`；是否被 `allowedOpenIds` 拦截（日志会记录）；应用后台事件订阅是否为长连接 |
 | 卡片显示「无法获取模型列表」 | 在终端运行 `pi` 确认已 `/login` 或配置 provider；`/model auto` 后可让 Pi 自动选择 |

@@ -1,9 +1,19 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { configFilePath, loadConfigFile } from "../src/config.js";
-import { SetupError, botLink, runSetup, type RegisterAppOptions, type RegisterAppResult, type SetupDependencies } from "../src/feishu/onboarding.js";
+import {
+  SetupError,
+  botLink,
+  canOpenBrowser,
+  openInBrowser,
+  runSetup,
+  type RegisterAppOptions,
+  type RegisterAppResult,
+  type SetupDependencies,
+} from "../src/feishu/onboarding.js";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -183,6 +193,33 @@ describe("runSetup — one-click app creation", () => {
     const { deps } = createDeps({ result: { client_id: "", client_secret: "" } });
     await expect(runSetup({ homeDir: home }, deps)).rejects.toThrow(/未返回 App ID/);
     expect(fs.existsSync(configFilePath(home))).toBe(false);
+  });
+});
+
+describe("openInBrowser", () => {
+  const url = "https://open.feishu.cn/page/launcher?user_code=ABCD-EFGH&from=sdk";
+
+  it("skips launching on headless Linux (SSH / server) where xdg-open cannot work", () => {
+    expect(canOpenBrowser("linux", {})).toBe(false);
+    expect(canOpenBrowser("linux", { SSH_CONNECTION: "10.0.0.1 1 10.0.0.2 22" })).toBe(false);
+    expect(canOpenBrowser("linux", { DISPLAY: ":0" })).toBe(true);
+    expect(canOpenBrowser("linux", { WAYLAND_DISPLAY: "wayland-0" })).toBe(true);
+    expect(canOpenBrowser("darwin", {})).toBe(true);
+    expect(canOpenBrowser("win32", {})).toBe(true);
+
+    const spawnSpy = vi.fn();
+    expect(openInBrowser(url, { platform: "linux", env: {}, spawn: spawnSpy as never })).toBe(false);
+    expect(spawnSpy).not.toHaveBeenCalled();
+  });
+
+  it("swallows asynchronous spawn errors so a failing xdg-open cannot crash Pi", () => {
+    const child = new EventEmitter() as EventEmitter & { unref(): void };
+    child.unref = () => {};
+    const spawnSpy = vi.fn(() => child);
+    expect(openInBrowser(url, { platform: "linux", env: { DISPLAY: ":0" }, spawn: spawnSpy as never })).toBe(true);
+    expect(spawnSpy).toHaveBeenCalledWith("xdg-open", [url], { detached: true, stdio: "ignore" });
+    const error = Object.assign(new Error("spawn xdg-open EACCES"), { code: "EACCES", errno: -13 });
+    expect(() => child.emit("error", error)).not.toThrow();
   });
 });
 
