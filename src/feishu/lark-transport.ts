@@ -2,6 +2,7 @@ import * as lark from "@larksuiteoapi/node-sdk";
 import type { BotAddedEvent, CardActionEvent, NormalizedMessage } from "@larksuiteoapi/node-sdk";
 import type { FeishuDomain } from "../config.js";
 import { errorMessage } from "../util/text.js";
+import { MAX_IMAGE_BYTES } from "./transport.js";
 import type { Card } from "./cards.js";
 import type {
   FeishuTransport,
@@ -174,8 +175,21 @@ export class LarkTransport implements FeishuTransport {
     return { messageId: result.messageId };
   }
 
-  async downloadImage(fileKey: string): Promise<{ data: Buffer; mimeType: string }> {
-    const data = await this.channel.downloadResource(fileKey, "image");
+  async downloadImage(fileKey: string, messageId: string): Promise<{ data: Buffer; mimeType: string }> {
+    const resource = await this.channel.rawClient.im.v1.messageResource.get({
+      path: { message_id: messageId, file_key: fileKey },
+      params: { type: "image" },
+    });
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of resource.getReadableStream()) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += bytes.length;
+      if (size > MAX_IMAGE_BYTES) throw new Error("图片超过 8 MB");
+      chunks.push(bytes);
+    }
+    if (!size) throw new Error("图片内容为空");
+    const data = Buffer.concat(chunks, size);
     return { data, mimeType: detectImageMime(data) };
   }
 

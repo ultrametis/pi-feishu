@@ -248,6 +248,37 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
     expect(listPlain).toContain("project-b"); // cwd is shortened for display, but both sessions show the moved directory
   }, 40_000);
 
+  it("interrupts a streaming Pi task, clears stale follow-ups and starts a separate run", async () => {
+    const world = await createRealWorld();
+    const oldId = await sendAndGetCard(world, "SLOW_STREAM 正在执行很长的旧任务，请稍等");
+    await waitFor(() => mock.requests.length === 1, 15_000);
+    world.transport.emitMessage({ chatId: "oc_real", content: "旧队列消息" });
+    await world.gateway.idle();
+    const menu = await sendAndGetCard(world, "/menu");
+    world.transport.emitCardAction({ op: "busy_mode", mode: "interrupt" }, { chatId: "oc_real", messageId: menu });
+    await world.gateway.idle();
+    const nextId = await sendAndGetCard(world, "只执行新任务");
+    await waitForTitle(world, oldId, "Pi · 已停止", 10_000);
+    await waitForTitle(world, nextId, "Pi · 已完成", 15_000);
+    expect(plain(world.transport.latestCards.get(nextId))).toContain("收到：只执行新任务");
+    expect(mock.requests).toHaveLength(2);
+    expect(JSON.stringify(mock.requests.at(-1)?.messages)).not.toContain("旧队列消息");
+  }, 40_000);
+
+  it("resets a resumed session to Pi's automatic model and retains history", async () => {
+    const world = await createRealWorld({ defaultModel: null });
+    await waitForTitle(world, await sendAndGetCard(world, "自动选择基准"), "Pi · 已完成", 15_000);
+    const initial = mock.requests.at(-1)!.model;
+    const alternate = initial === "mock-fast" ? "mock-sonnet" : "mock-fast";
+    await sendAndGetCard(world, "/model " + alternate);
+    await waitForTitle(world, await sendAndGetCard(world, "指定模型"), "Pi · 已完成", 15_000);
+    expect(mock.requests.at(-1)!.model).toBe(alternate);
+    await sendAndGetCard(world, "/model auto");
+    await waitForTitle(world, await sendAndGetCard(world, "恢复自动"), "Pi · 已完成", 15_000);
+    expect(mock.requests.at(-1)!.model).toBe(initial);
+    expect(JSON.stringify(mock.requests.at(-1)?.messages)).toContain("自动选择基准");
+  }, 40_000);
+
   it("auto-selects a real configured provider model when no default model is set", async () => {
     const world = await createRealWorld({ defaultModel: null });
     const runId = await sendAndGetCard(world, "自动选择模型");

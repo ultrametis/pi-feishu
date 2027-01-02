@@ -500,6 +500,10 @@ export class RunTracker {
   /** Collect ImageContent blocks emitted during the run so the presenter can send them to Feishu. */
   private captureImages(content: unknown): void {
     for (const image of extractImageBlocks(content)) {
+      if (image.data.length > 4 * Math.ceil(MAX_RUN_IMAGE_BYTES / 3)) {
+        this.addNote(`图片超过 ${Math.round(MAX_RUN_IMAGE_BYTES / (1024 * 1024))} MB，未发送到飞书`);
+        continue;
+      }
       const buffer = Buffer.from(image.data, "base64");
       if (buffer.length === 0) continue;
       if (buffer.length > MAX_RUN_IMAGE_BYTES) {

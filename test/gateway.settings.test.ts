@@ -161,6 +161,10 @@ describe("PiFeishuGateway — working directory", () => {
     await send(world, "/menu");
     const menuId2 = lastCardId(world);
     await click(world, { op: "cwd_custom" }, { messageId: menuId2 });
+    for (const value of [{ op: "pending_cancel" }, { op: "nav", to: "main" }, { op: "cwd_mkdir" }]) {
+      await click(world, value, { messageId: menuId2, openId: "ou_other" });
+      expect(chat().pending).toMatchObject({ kind: "cwd", operatorId: "ou_user_1" });
+    }
     // Another group member's plain text must not be consumed as the path.
     await send(world, "hello from someone else", { chatId: "oc_chat_1", chatType: "group", senderId: "ou_other" });
     expect(chat().pending).toMatchObject({ kind: "cwd", operatorId: "ou_user_1" });

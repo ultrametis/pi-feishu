@@ -8,6 +8,7 @@ export interface SessionRecord {
   name: string;
   cwd: string;
   model?: ModelRef;
+  autoModel?: boolean;
   /** Pi's own JSONL session file, captured from get_state or passed via --session on resume. */
   piSessionFile?: string;
   createdAt: number;
@@ -35,6 +36,7 @@ export interface ChatState {
   lastCwd: string;
   sessions: SessionRecord[];
   pending?: PendingInput;
+  busyMode?: "queue" | "interrupt";
 }
 
 export interface PersistedState {
@@ -152,6 +154,7 @@ export class StateStore {
         if (record.model && typeof record.model.provider === "string" && typeof record.model.id === "string") {
           session.model = { provider: record.model.provider, id: record.model.id };
         }
+        if (record.autoModel === true) session.autoModel = true;
         if (typeof record.piSessionFile === "string" && record.piSessionFile) session.piSessionFile = record.piSessionFile;
         sessions.push(session);
       }
@@ -167,6 +170,7 @@ export class StateStore {
       sessions,
     };
     if (raw.chatType === "p2p" || raw.chatType === "group") chat.chatType = raw.chatType;
+    if (raw.busyMode === "queue" || raw.busyMode === "interrupt") chat.busyMode = raw.busyMode;
     if (raw.pending && typeof raw.pending === "object") {
       const pending = raw.pending as Partial<PendingInput>;
       if (

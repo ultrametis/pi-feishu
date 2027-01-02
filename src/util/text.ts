@@ -89,6 +89,17 @@ export function resolveExistingCwd(preferred?: string | null, homeDir: string = 
   return process.cwd();
 }
 
+/** Keep menus available even if every configured root is offline. Validate again before spawn. */
+export function gatewayCwd(preferred: string | undefined, allowedRoots: string[]): string {
+  if (!allowedRoots.length) return resolveExistingCwd(preferred);
+  for (const candidate of [preferred, ...allowedRoots]) {
+    if (!candidate) continue;
+    const check = validateDirectory(candidate, { allowedRoots });
+    if (check.ok && check.resolved) return check.resolved;
+  }
+  return resolveUserPath(allowedRoots[0]!);
+}
+
 export interface DirectoryCheck {
   ok: boolean;
   resolved?: string;
@@ -123,10 +134,10 @@ export function validateDirectory(rawPath: string, options: { allowedRoots?: str
   if (roots.length > 0) {
     const allowed = roots.some((root) => {
       try {
-        const realRoot = fs.realpathSync(resolveUserPath(root, options.baseDir));
+        const realRoot = fs.realpathSync(resolveUserPath(root));
         return isPathInside(real, realRoot);
       } catch {
-        return isPathInside(real, path.resolve(root));
+        return false;
       }
     });
     if (!allowed) {

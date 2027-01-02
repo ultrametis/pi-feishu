@@ -14,7 +14,7 @@ import {
   type PiFeishuConfig,
 } from "./config.js";
 import { createLogger } from "./util/logger.js";
-import { errorMessage, isDirectoryPath, resolveExistingCwd } from "./util/text.js";
+import { errorMessage, gatewayCwd, validateDirectory } from "./util/text.js";
 import { PiFeishuHost } from "./feishu/extension-host.js";
 import { gatewayLockPath, isProcessAlive, readGatewayLock } from "./feishu/gateway-lock.js";
 import { SetupError, botLink, fetchBotInfo, runSetup } from "./feishu/onboarding.js";
@@ -300,8 +300,8 @@ async function commandStart(args: string[]): Promise<number> {
   console.log("");
   console.log(`✅ 机器人「${botName}」已上线，正在通过长连接监听消息。`);
   console.log(`   打开飞书对话：${botLink(config.appId, config.domain)}`);
-  const effectiveCwd = resolveExistingCwd(config.defaultCwd);
-  console.log(`   默认工作目录：${effectiveCwd}${effectiveCwd !== config.defaultCwd ? `（配置的目录不存在，已回退到主目录）` : ""}`);
+  const effectiveCwd = gatewayCwd(config.defaultCwd, config.allowedRoots);
+  console.log(`   默认工作目录：${effectiveCwd}${effectiveCwd !== config.defaultCwd ? `（配置的目录不可用，已选择备用路径）` : ""}`);
   console.log(`   默认模型：${config.defaultModel ? `${config.defaultModel.provider}/${config.defaultModel.id}` : "自动选择"}`);
   console.log("   在飞书里发送 /menu 打开交互菜单；按 Ctrl+C 停止。");
   console.log("");
@@ -365,11 +365,11 @@ async function commandDoctor(args: string[]): Promise<number> {
     console.log("   修复：安装 Pi（见 https://pi.dev），或在 config.json 中设置 piCommand 为可执行文件路径。");
   }
 
-  const cwdOk = isDirectoryPath(config.defaultCwd);
+  const cwdOk = validateDirectory(config.defaultCwd, { allowedRoots: config.allowedRoots }).ok;
   report(
     true,
     "初始默认工作目录",
-    cwdOk ? config.defaultCwd : `${config.defaultCwd}（不存在，运行时将回退到主目录 ${resolveExistingCwd(undefined)}）`,
+    cwdOk ? config.defaultCwd : `${config.defaultCwd}（不可用，候选目录 ${gatewayCwd(undefined, config.allowedRoots)}）`,
   );
 
   const stateFile = stateFilePath(homeDir);

@@ -29,6 +29,7 @@ export type CardActionValue =
   | { op: "model_set"; provider: string; id: string; page?: number }
   | { op: "model_page"; page: number }
   | { op: "model_auto" }
+  | { op: "busy_mode"; mode: "queue" | "interrupt" }
   | { op: "stop"; from: "menu" | "run"; sid?: string }
   | { op: "pending_cancel" };
 
@@ -144,6 +145,8 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
     lines.push(`**工作目录**：\`${chat.lastCwd ?? options.config.defaultCwd}\``);
   }
   lines.push(`**默认模型**：\`${modelLabel(defaultModel)}\``);
+  const interrupt = chat.busyMode === "interrupt";
+  lines.push(`**运行中收到新消息**：${interrupt ? "停止当前任务，清空其队列并执行新消息" : "排队，等当前任务完成"}`);
   const status = options.running ? "⏳ 正在运行任务" : "🟢 空闲";
   lines.push(`**运行状态**：${status}`);
   elements.push(markdown(lines.join("\n")));
@@ -167,6 +170,12 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
       button("停止任务", "danger", { op: "stop", from: "menu" }),
       button("使用帮助", "default", { op: "nav", to: "help" }),
       button("刷新菜单", "default", { op: "nav", to: "main" }),
+    ]),
+  );
+  elements.push(
+    actions([
+      button(interrupt ? "排队等待" : "✓ 排队等待", interrupt ? "default" : "primary", { op: "busy_mode", mode: "queue" }),
+      button(interrupt ? "✓ 中断并执行" : "中断并执行", interrupt ? "primary" : "default", { op: "busy_mode", mode: "interrupt" }),
     ]),
   );
   elements.push(note("直接发送任务即可让 Pi 开始工作；群聊中请 @我。发送 /menu 可随时打开此菜单。"));
@@ -456,7 +465,7 @@ export function buildModelsCard(chat: ChatState, modelsInput: RpcModel[], reques
 
 export function buildHelpCard(): Card {
   const lines = [
-    "**直接发消息**：发送任意文字（可带图片）即可让 Pi 在当前会话中工作；任务运行中再发消息会加入后续队列。",
+    "**直接发消息**：发送任意文字（可带图片）即可让 Pi 在当前会话中工作；在主菜单选择「排队等待」或「中断并执行」，决定任务运行中如何处理新消息。",
     "",
     "**斜杠命令**",
     "• `/menu` `/help` — 打开交互菜单 / 查看帮助",

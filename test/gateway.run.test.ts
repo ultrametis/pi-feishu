@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { StateStore } from "../src/state.js";
 import { cardTitle } from "./helpers/fake-transport.js";
 import { buttons, click, findButton, lastCard, plain, send, sleep, waitForCardText, waitForTitle } from "./helpers/gateway-helpers.js";
 import { assistantMessageEvent, createTestWorld, emitTextRun, SAMPLE_USAGE, waitFor, type TestWorld } from "./helpers/world.js";
@@ -23,6 +24,89 @@ function latestSentCardId(world: TestWorld): string {
 }
 
 describe("PiFeishuGateway — streaming runs", () => {
+  it("persists busy mode per chat, waits for settlement, and ignores a stale stop button", async () => {
+    const world = await makeWorld({ behavior: {
+      onAbort(proc) { setTimeout(() => proc.emit({ type: "agent_settled", aborted: true }), 25); },
+    } });
+    await send(world, "旧任务", { messageId: "old" });
+    const old = latestSentCardId(world);
+    const stop = findButton(lastCard(world), v => v.op === "stop")!;
+    await send(world, "/menu");
+    const menu = latestSentCardId(world);
+    const mode = (value: string) => findButton(world.transport.latestCards.get(menu), v => v.op === "busy_mode" && v.mode === value)!;
+    expect(plain(lastCard(world))).toContain("排队");
+    await click(world, mode("interrupt"), { messageId: menu });
+    const proc = world.fake.instances[0]!;
+    expect(proc.requests.at(-1)?.type).toBe("prompt");
+    expect(new StateStore(world.stateStore.file).getChat("oc_chat_1")?.busyMode).toBe("interrupt");
+    expect(world.manager.ensureChat("other").busyMode).not.toBe("interrupt");
+    await send(world, "新任务", { messageId: "next" });
+    expect(proc.requests.slice(-3).map(r => r.type)).toEqual(["abort", "clear_queue", "prompt"]);
+    expect(proc.requests.at(-1)).toMatchObject({ message: "新任务" });
+    expect(world.transport.activeEmojis("old")).toEqual([]);
+    expect(world.transport.activeEmojis("next")).toEqual(["Typing"]);
+    expect(cardTitle(world.transport.latestCards.get(old)!)).toBe("Pi · 已停止");
+    await click(world, stop, { messageId: old });
+    expect(proc.requests.at(-1)?.type).toBe("prompt");
+    await click(world, mode("queue"), { messageId: menu });
+    await send(world, "补充");
+    expect(proc.requests.at(-1)?.type).toBe("follow_up");
+    emitTextRun(proc, "done");
+    await world.gateway.idle();
+    expect(world.transport.activeEmojis("next")).toEqual([]);
+  });
+
+  it("does not enqueue a replacement when interruption fails", async () => {
+    const world = await makeWorld({ behavior: { onAbort() { throw new Error("abort failed"); } } });
+    await send(world, "first");
+    world.manager.ensureChat("oc_chat_1").busyMode = "interrupt";
+    await send(world, "second", { messageId: "rejected" });
+    expect(plain(lastCard(world))).toContain("新任务未启动");
+    expect(world.transport.activeEmojis("rejected")).toEqual(["CrossMark"]);
+    expect(world.fake.instances[0]!.requests.at(-1)?.type).toBe("abort");
+    emitTextRun(world.fake.instances[0]!, "done");
+    await world.gateway.idle();
+  });
+
+  it("serializes rapid replacements and leaves only the last task running", async () => {
+    const world = await makeWorld({ behavior: {
+      async onAbort(proc) {
+        await sleep(5);
+        proc.emit({ type: "agent_settled", aborted: true });
+      },
+    } });
+    world.manager.ensureChat("oc_chat_1").busyMode = "interrupt";
+    for (const content of ["first", "second", "third"]) world.transport.emitMessage({ content });
+    await world.gateway.idle();
+    const proc = world.fake.instances[0]!;
+    expect(proc.requests.filter(r => r.type === "abort")).toHaveLength(2);
+    expect(proc.requests.at(-1)).toMatchObject({ type: "prompt", message: "third" });
+    expect(world.transport.cards.map(c => cardTitle(world.transport.latestCards.get(c.messageId)!)).slice(0, 2))
+      .toEqual(["Pi · 已停止", "Pi · 已停止"]);
+    emitTextRun(proc, "done");
+    await world.gateway.idle();
+  });
+
+  it("does not spawn after shutdown starts during a delayed card send", async () => {
+    const world = await makeWorld();
+    const sendCard = world.transport.sendCard.bind(world.transport);
+    let resume!: () => void;
+    const paused = new Promise<void>(resolve => { resume = resolve; });
+    let sending = false;
+    world.transport.sendCard = async (...args) => {
+      sending = true;
+      await paused;
+      return sendCard(...args);
+    };
+    world.transport.emitMessage({ content: "delayed" });
+    await waitFor(() => sending);
+    const stopped = world.gateway.stop();
+    resume();
+    await stopped;
+    expect(world.fake.instances).toHaveLength(0);
+    expect(world.manager.liveCount()).toBe(0);
+  });
+
   it("auto-creates a session, streams text/tool progress into one card, and finalizes it", async () => {
     const world = await makeWorld({ showThinking: true });
     await send(world, "帮我检查项目");
@@ -247,7 +331,7 @@ describe("PiFeishuGateway — streaming runs", () => {
 
   it("reports image download failures without creating a session or starting Pi", async () => {
     const world = await makeWorld();
-    world.transport.emitMessage({ content: "", resources: [{ type: "image", fileKey: "missing" }] });
+    world.transport.emitMessage({ content: "![image](missing)", resources: [{ type: "image", fileKey: "missing" }] });
     await world.gateway.idle();
     expect(world.fake.instances).toHaveLength(0);
     expect(world.manager.ensureChat("oc_chat_1").sessions).toHaveLength(0);

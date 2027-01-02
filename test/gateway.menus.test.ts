@@ -27,7 +27,7 @@ describe("PiFeishuGateway — menus and navigation", () => {
     expect(menuRecord.replyTo).toBeDefined();
     expect(cardText(menuRecord.card)).toContain("尚未选择会话");
     const menuOps = buttons(menuRecord.card).map((value) => value.op);
-    expect(menuOps).toEqual(["session_new", "nav", "nav", "nav", "stop", "nav", "nav"]);
+    expect(menuOps).toEqual(["session_new", "nav", "nav", "nav", "stop", "nav", "nav", "busy_mode", "busy_mode"]);
     const menuId = menuRecord.messageId;
 
     await click(world, { op: "nav", to: "sessions" }, { messageId: menuId });

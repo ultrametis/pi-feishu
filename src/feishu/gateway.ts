@@ -1,5 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
+import { prepareNewDirectory, validateCwdInput } from "./directories.js";
 import type { ConfigStore, ModelRef, PiFeishuConfig } from "../config.js";
 import {
   PENDING_TTL_MS,
@@ -15,7 +14,7 @@ import {
 import type { AgentManager } from "../pi/agent-manager.js";
 import type { ImageInput, RpcModel } from "../pi/types.js";
 import type { RunSnapshot } from "../pi/run-state.js";
-import { errorMessage, inlineCode, isDirectoryPath, isPathInside, resolveExistingCwd, resolveUserPath, validateDirectory } from "../util/text.js";
+import { errorMessage, inlineCode, gatewayCwd, validateDirectory } from "../util/text.js";
 import type { Logger } from "../util/logger.js";
 import {
   SESSIONS_PAGE_SIZE,
@@ -33,6 +32,7 @@ import {
   type Card,
 } from "./cards.js";
 import { parseCommand, type ParsedCommand } from "./commands.js";
+import { MAX_IMAGE_BYTES } from "./transport.js";
 import { BusyReaction } from "./reactions.js";
 import { RunCardPresenter } from "./run-presenter.js";
 import type {
@@ -54,7 +54,6 @@ export interface GatewayOptions {
 }
 
 const MAX_IMAGES_PER_MESSAGE = 4;
-const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MESSAGE_DEDUP_TTL_MS = 10 * 60 * 1000;
 const MAX_SEEN_MESSAGES = 2000;
 
@@ -105,8 +104,8 @@ export class PiFeishuGateway {
     this.transport.onCardAction((event) => this.onCardAction(event));
     this.transport.onBotAdded((event) => this.onBotAdded(event));
     this.transport.onError((error) => this.logger.warn(`飞书通道错误：${errorMessage(error)}`));
-    if (!isDirectoryPath(this.config.defaultCwd)) {
-      this.logger.warn(`配置的初始默认工作目录不存在，已回退到主目录：${this.config.defaultCwd} → ${resolveExistingCwd(undefined)}`);
+    if (!validateDirectory(this.config.defaultCwd, { allowedRoots: this.config.allowedRoots }).ok) {
+      this.logger.warn(`默认工作目录不可用：${this.config.defaultCwd}，候选目录：${this.effectiveDefaultCwd}`);
     }
     await this.transport.connect();
     this.logger.info(`飞书机器人已连接${this.transport.botName ? `：${this.transport.botName}` : ""}`);
@@ -115,18 +114,7 @@ export class PiFeishuGateway {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    // New events are ignored from here on. Let already-queued chat tasks finish their synchronous
-    // bookkeeping/prompt hand-off first, so nothing can spawn a Pi process after shutdown begins.
-    const pendingTails = [...this.tails.values()];
-    if (pendingTails.length > 0) {
-      await Promise.race([
-        Promise.allSettled(pendingTails),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 3000);
-          timer.unref?.();
-        }),
-      ]);
-    }
+    // Close the process gate before waiting for slow card sends or image downloads.
     try {
       await this.manager.shutdown();
     } catch (error) {
@@ -272,6 +260,10 @@ export class PiFeishuGateway {
 
   private async handleMessage(message: IncomingMessage, reaction: BusyReaction | null): Promise<void> {
     try {
+      if (this.stopped) {
+        await reaction?.finish("aborted");
+        return;
+      }
       const text = (message.content ?? "").trim();
       const chat = this.manager.ensureChat(message.chatId, message.chatType);
       const pending = getValidPending(chat, this.now());
@@ -323,7 +315,7 @@ export class PiFeishuGateway {
 
   private async applyPendingInput(message: IncomingMessage, chat: ChatState, pending: PendingInput, text: string): Promise<void> {
     if (pending.kind === "mkdir") {
-      const prepared = this.prepareNewDirectory(chat, text);
+      const prepared = prepareNewDirectory(chat, text, this.config, this.isChatRunning(chat));
       if (!prepared.ok) {
         // Keep waiting for a valid directory name.
         await this.replyCard(message.chatId, buildPendingInputCard(chat, "mkdir", { error: prepared.error }), message.messageId);
@@ -346,7 +338,7 @@ export class PiFeishuGateway {
     }
 
     if (pending.kind === "cwd") {
-      const check = this.validateCwdInput(chat, text);
+      const check = validateCwdInput(chat, text, this.config);
       if (!check.ok || !check.resolved) {
         // Keep waiting for a valid path.
         await this.replyCard(message.chatId, buildPendingInputCard(chat, "cwd", { error: check.error ?? "无效的目录" }), message.messageId);
@@ -398,7 +390,7 @@ export class PiFeishuGateway {
     let failed = 0;
     for (const resource of resources) {
       try {
-        const { data, mimeType } = await this.transport.downloadImage(resource.fileKey);
+        const { data, mimeType } = await this.transport.downloadImage(resource.fileKey, message.messageId);
         if (data.length > MAX_IMAGE_BYTES) {
           failed += 1;
           this.logger.warn(`图片 ${resource.fileKey} 超过 ${MAX_IMAGE_BYTES} 字节，已跳过`);
@@ -416,6 +408,12 @@ export class PiFeishuGateway {
   /** Returns true when the message's Typing reaction was handed off to a run (or already settled here). */
   private async startPrompt(message: IncomingMessage, chat: ChatState, rawText: string, reaction: BusyReaction | null): Promise<boolean> {
     const { images, failed } = await this.collectImages(message);
+    for (const resource of message.resources) {
+      if (resource.type === "image") rawText = rawText.replaceAll(`![image](${resource.fileKey})`, "").trim();
+    }
+    if (failed > 0 && rawText) {
+      await this.sendMarkdown(message.chatId, `有 ${failed} 张图片下载失败，将使用其余内容。`, message.messageId);
+    }
     if (!rawText && images.length === 0) {
       await this.replyMain(message, chat, {
         error: failed > 0 ? "图片下载失败，请重新发送图片。" : "没有收到可处理的文字或图片。",
@@ -432,7 +430,17 @@ export class PiFeishuGateway {
     }
     const promptText = rawText || "请查看并处理这张图片。";
 
-    if (this.manager.isRunning(active.id)) {
+    if (this.stopped) return false;
+    if (this.manager.isRunning(active.id) && chat.busyMode === "interrupt") {
+      try {
+        await this.manager.interrupt(chat.chatId, active.id);
+      } catch (error) {
+        await reaction?.finish("error");
+        await this.replyMain(message, chat, { error: `中断失败，新任务未启动：${errorMessage(error)}` });
+        return true;
+      }
+      if (this.stopped) return false;
+    } else if (this.manager.isRunning(active.id)) {
       let followUpAccepted = false;
       try {
         await this.manager.followUp(chat.chatId, active.id, promptText, images.length > 0 ? images : undefined);
@@ -524,6 +532,12 @@ export class PiFeishuGateway {
   // ---------------------------------------------------------------------------
 
   private async executeCommand(message: IncomingMessage, chat: ChatState, command: ParsedCommand): Promise<void> {
+    const pending = getValidPending(chat, this.now());
+    if (pending && pending.operatorId !== message.senderId &&
+        (["new", "switch"].includes(command.name) || (command.name === "rename" && !command.args) || (command.name === "cwd" && command.args))) {
+      await this.replyMain(message, chat, { error: "其他成员正在输入，请等待对方完成或取消。" });
+      return;
+    }
     switch (command.name) {
       case "menu":
       case "status": {
@@ -696,20 +710,17 @@ export class PiFeishuGateway {
   }
 
   private async clearDefaultModel(message: IncomingMessage, chat: ChatState): Promise<void> {
-    const banner = this.clearDefaultModelState(chat);
+    const banner = await this.clearDefaultModelState(chat);
     await this.replyMain(message, chat, { banner });
   }
 
   /** Clear the default model and (when the active session is idle) let Pi auto-select for it too. */
-  private clearDefaultModelState(chat: ChatState): string {
+  private async clearDefaultModelState(chat: ChatState): Promise<string> {
     this.configStore.data.defaultModel = null;
     this.configStore.save();
     const active = getActiveSession(chat);
     if (active && !this.manager.isRunning(active.id)) {
-      if (active.model) {
-        delete active.model;
-        this.stateStore.save();
-      }
+      await this.manager.resetSessionModel(active);
       return "✅ 已清除默认模型，默认与当前会话都将由 Pi 自动选择模型。";
     }
     if (active) {
@@ -752,6 +763,7 @@ export class PiFeishuGateway {
   // ---------------------------------------------------------------------------
 
   private async handleCardAction(event: IncomingCardAction): Promise<void> {
+    if (this.stopped) return;
     const chat = this.manager.ensureChat(event.chatId);
     const update = (card: Card) => this.safeUpdate(event.messageId, card);
     const action = decodeActionValue(event.action?.value);
@@ -760,7 +772,21 @@ export class PiFeishuGateway {
       return;
     }
 
+    if (action.op === "busy_mode") {
+      if (action.mode !== "queue" && action.mode !== "interrupt") return;
+      chat.busyMode = action.mode;
+      this.stateStore.save();
+      await update(this.mainCard(chat, { banner: action.mode === "interrupt"
+        ? "已启用中断模式。下次发来新任务时，将停止当前任务并清空其队列。"
+        : "本聊天的新任务将在当前任务完成后执行。" }));
+      return;
+    }
     const pendingBefore = getValidPending(chat, this.now());
+    const otherPending = pendingBefore && pendingBefore.operatorId !== event.operator.openId;
+    if (otherPending && ["pending_cancel", "cwd_custom", "cwd_mkdir", "session_rename_prompt", "session_new", "session_switch", "cwd_set", "session_delete_confirm"].includes(action.op)) {
+      await this.sendMarkdown(chat.chatId, "其他成员正在输入，请等待对方完成或取消。");
+      return;
+    }
     if (action.op === "pending_cancel") {
       const wasKind = pendingBefore?.kind;
       if (pendingBefore) {
@@ -774,7 +800,7 @@ export class PiFeishuGateway {
       }
       return;
     }
-    if (pendingBefore) {
+    if (pendingBefore && !otherPending && action.op !== "stop") {
       delete chat.pending;
       this.stateStore.save();
     }
@@ -912,14 +938,16 @@ export class PiFeishuGateway {
         return;
       }
       case "model_auto": {
-        const banner = this.clearDefaultModelState(chat);
+        const banner = await this.clearDefaultModelState(chat);
         await update(this.mainCard(chat, { banner }));
         return;
       }
       case "stop": {
         if (action.from === "run") {
           const sid = typeof action.sid === "string" ? action.sid : "";
-          if (sid) this.manager.abort(sid);
+          if (sid && findSession(chat, sid) && this.activePresenters.get(sid)?.messageId === event.messageId) {
+            this.manager.abort(sid);
+          }
           return;
         }
         const active = getActiveSession(chat);
@@ -986,83 +1014,12 @@ export class PiFeishuGateway {
     return { error: `未找到会话：${target}` };
   }
 
-  /** Configured initial directory, or the home directory when the configured one was deleted. */
   private get effectiveDefaultCwd(): string {
-    return resolveExistingCwd(this.config.defaultCwd);
-  }
-
-  /** Relative cwd inputs are resolved against the first existing directory among session / chat / config cwd. */
-  private cwdBaseDir(chat: ChatState): string {
-    const active = getActiveSession(chat);
-    for (const candidate of [active?.cwd, chat.lastCwd, this.config.defaultCwd]) {
-      if (isDirectoryPath(candidate)) return candidate!;
-    }
-    return resolveExistingCwd(undefined);
-  }
-
-  private validateCwdInput(chat: ChatState, rawPath: string): ReturnType<typeof validateDirectory> {
-    return validateDirectory(rawPath, { allowedRoots: this.config.allowedRoots, baseDir: this.cwdBaseDir(chat) });
-  }
-
-  /** Resolve, validate and create a directory for the "新建目录" prompt (under the current working directory). */
-  private prepareNewDirectory(chat: ChatState, rawInput: string): { ok: true; dir: string; existed: boolean } | { ok: false; error: string } {
-    const baseDir = this.cwdBaseDir(chat);
-    let target: string;
-    try {
-      target = resolveUserPath(rawInput, baseDir);
-    } catch (error) {
-      return { ok: false, error: errorMessage(error) };
-    }
-    if (this.isChatRunning(chat)) {
-      return { ok: false, error: "当前会话有任务正在运行，请先停止任务（/stop）再修改工作目录" };
-    }
-    // Check allowedRoots before touching the filesystem so nothing is created outside the allowed roots.
-    if (this.config.allowedRoots.length > 0 && !this.isWithinAllowedRoots(target)) {
-      return { ok: false, error: `目录不在允许范围内（allowedRoots）：${target}` };
-    }
-    let existed = true;
-    try {
-      if (!fs.existsSync(target)) {
-        existed = false;
-        fs.mkdirSync(target, { recursive: true });
-      } else if (!fs.statSync(target).isDirectory()) {
-        return { ok: false, error: `同名文件已存在：${target}` };
-      }
-    } catch (error) {
-      return { ok: false, error: `创建目录失败：${errorMessage(error)}` };
-    }
-    const check = validateDirectory(target, { allowedRoots: this.config.allowedRoots, baseDir });
-    if (!check.ok || !check.resolved) return { ok: false, error: check.error ?? "无效的目录" };
-    return { ok: true, dir: check.resolved, existed };
-  }
-
-  private isWithinAllowedRoots(target: string): boolean {
-    // Resolve symlinks on the nearest existing ancestor so a link inside a root cannot escape it.
-    let existing = target;
-    const tail: string[] = [];
-    while (!fs.existsSync(existing)) {
-      const parent = path.dirname(existing);
-      if (parent === existing) break;
-      tail.unshift(path.basename(existing));
-      existing = parent;
-    }
-    let canonical = target;
-    try {
-      canonical = path.join(fs.realpathSync(existing), ...tail);
-    } catch {
-      // Fall back to the lexical target.
-    }
-    return this.config.allowedRoots.some((root) => {
-      try {
-        return isPathInside(canonical, fs.realpathSync(resolveUserPath(root)));
-      } catch {
-        return isPathInside(canonical, path.resolve(root));
-      }
-    });
+    return gatewayCwd(this.config.defaultCwd, this.config.allowedRoots);
   }
 
   private async applyCwd(chat: ChatState, rawPath: string): Promise<{ ok: true; banner: string } | { ok: false; error: string }> {
-    const check = this.validateCwdInput(chat, rawPath);
+    const check = validateCwdInput(chat, rawPath, this.config);
     if (!check.ok || !check.resolved) return { ok: false, error: check.error ?? "无效的目录" };
     try {
       const record = await this.manager.changeCwd(chat.chatId, check.resolved);

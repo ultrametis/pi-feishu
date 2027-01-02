@@ -302,6 +302,40 @@ describe("AgentManager", () => {
     expect(world.fake.instances[0]!.stopCount).toBe(1);
   });
 
+  it("evicts excess processes once simultaneous runs settle", async () => {
+    const world = makeWorld({ maxLiveSessions: 1 });
+    for (const chat of ["a", "b"]) {
+      await world.manager.prompt(chat, world.manager.createSession(chat).id, "hi");
+    }
+    expect(world.manager.liveCount()).toBe(2);
+    for (const proc of world.fake.instances) emitTextRun(proc, "done");
+    expect(world.manager.liveCount()).toBe(1);
+    expect(world.fake.instances.filter(p => p.alive)).toHaveLength(1);
+  });
+
+  it("blocks delayed prompts and model probes after shutdown", async () => {
+    const world = makeWorld();
+    const session = world.manager.createSession("a");
+    await world.manager.shutdown();
+    await expect(world.manager.prompt("a", session.id, "late")).rejects.toThrow("关闭");
+    await expect(world.manager.listModels("b")).rejects.toThrow("关闭");
+    expect(world.fake.instances).toHaveLength(0);
+  });
+
+  it("falls back only within allowed roots and refuses to launch when all are unavailable", async () => {
+    const world = makeWorld();
+    const record = world.manager.createSession("a");
+    const missing = path.join(world.dir, "missing");
+    record.cwd = missing;
+    world.configStore.data.allowedRoots = [missing, world.projectDir2];
+    await world.manager.prompt("a", record.id, "hi");
+    expect(world.fake.instances[0]!.options.cwd).toBe(world.projectDir2);
+    world.configStore.data.allowedRoots = [missing];
+    const other = world.manager.createSession("b");
+    await expect(world.manager.prompt("b", other.id, "hi")).rejects.toThrow("目录不存在");
+    expect(world.fake.instances).toHaveLength(1);
+  });
+
   it("falls back to the home directory when a persisted session cwd was deleted", async () => {
     const world = makeWorld({ behavior: { onPrompt: (proc) => emitTextRun(proc, "ok") } });
     const session = world.manager.createSession("chat-2");

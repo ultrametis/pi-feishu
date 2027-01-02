@@ -10,7 +10,7 @@ import {
   type StateStore,
 } from "../state.js";
 import type { Logger } from "../util/logger.js";
-import { isDirectoryPath, resolveExistingCwd, truncateInline } from "../util/text.js";
+import { gatewayCwd, truncateInline, validateDirectory } from "../util/text.js";
 import { PiRpcError, type ExtensionUiRequest, type ImageInput, type PiAgentProcess, type PiProcessExit, type PiProcessFactory, type PromptResult, type RpcModel, type RpcSessionState } from "./types.js";
 import { spawnPiProcess } from "./process.js";
 import { RunTracker, isTerminalPhase, type RunSnapshot } from "./run-state.js";
@@ -33,6 +33,7 @@ export interface AgentManagerOptions {
 interface RunContext {
   tracker: RunTracker;
   callbacks?: RunCallbacks;
+  onSettled?: () => void;
 }
 
 interface LiveSession {
@@ -44,6 +45,7 @@ interface LiveSession {
   lastUsedAt: number;
   unsubscribers: Array<() => void>;
   run?: RunContext;
+  operations: number;
 }
 
 const START_TIMEOUT_MS = 30_000;
@@ -61,6 +63,11 @@ export class AgentManager {
   private readonly processFactory: PiProcessFactory;
   private readonly now: () => number;
   private shuttingDown = false;
+  private readonly probes = new Set<PiAgentProcess>();
+
+  private assertOpen(): void {
+    if (this.shuttingDown) throw new Error("网关正在关闭，无法启动新任务");
+  }
 
   constructor(private readonly options: AgentManagerOptions) {
     this.processFactory = options.processFactory ?? spawnPiProcess;
@@ -84,10 +91,11 @@ export class AgentManager {
   // ---------------------------------------------------------------------------
 
   ensureChat(chatId: string, chatType?: "p2p" | "group"): ChatState {
-    const defaultCwd = resolveExistingCwd(this.configStore.data.defaultCwd);
+    const { allowedRoots, defaultCwd: configured } = this.configStore.data;
+    const defaultCwd = gatewayCwd(configured, allowedRoots);
     const chat = this.stateStore.ensureChat(chatId, { chatType, defaultCwd });
-    if (!isDirectoryPath(chat.lastCwd)) {
-      this.logger.warn(`聊天默认工作目录不存在，已回退到主目录：${chat.lastCwd} → ${defaultCwd}`);
+    if (!validateDirectory(chat.lastCwd, { allowedRoots }).ok) {
+      this.logger.warn(`聊天默认工作目录不可用，已回退：${chat.lastCwd} → ${defaultCwd}`);
       chat.lastCwd = defaultCwd;
       this.stateStore.save();
     }
@@ -129,11 +137,7 @@ export class AgentManager {
   createSession(chatId: string, options: { name?: string; cwd?: string; model?: ModelRef; preservePending?: boolean } = {}): SessionRecord {
     const chat = this.ensureChat(chatId);
     const requestedCwd = path.resolve(options.cwd ?? chat.lastCwd ?? this.configStore.data.defaultCwd);
-    let cwd = requestedCwd;
-    if (!isDirectoryPath(cwd)) {
-      cwd = resolveExistingCwd(undefined);
-      this.logger.warn(`工作目录不存在，回退到主目录：${requestedCwd} → ${cwd}`);
-    }
+    const cwd = gatewayCwd(requestedCwd, this.configStore.data.allowedRoots);
     const now = this.now();
     const record: SessionRecord = {
       id: nextSessionId(chat),
@@ -222,6 +226,7 @@ export class AgentManager {
   // ---------------------------------------------------------------------------
 
   async changeCwd(chatId: string, resolvedDir: string): Promise<SessionRecord | undefined> {
+    this.checkCwd(resolvedDir);
     const chat = this.ensureChat(chatId);
     const record = getActiveSession(chat);
     if (!record) {
@@ -239,17 +244,29 @@ export class AgentManager {
     return record;
   }
 
+  async resetSessionModel(record: SessionRecord): Promise<void> {
+    const live = this.live.get(record.id);
+    if (live?.run) throw new Error("当前会话有任务正在运行");
+    if (live) await this.stopLive(live);
+    delete record.model;
+    record.autoModel = true;
+    this.stateStore.save();
+  }
+
   async setSessionModel(chatId: string, sessionId: string, ref: ModelRef): Promise<SessionRecord> {
     const record = this.requireSession(chatId, sessionId);
     const live = this.live.get(record.id);
     if (live?.run) throw new Error("当前会话有任务正在运行，请先停止任务（/stop）再切换模型");
     const previous = record.model;
+    const wasAuto = record.autoModel;
+    delete record.autoModel;
     record.model = { ...ref };
     this.stateStore.save();
     try {
       const ready = await this.ensureLive(chatId, record);
-      await ready.proc.request({ type: "set_model", provider: ref.provider, modelId: ref.id }, 20_000);
+      await this.withOperation(ready, () => ready.proc.request({ type: "set_model", provider: ref.provider, modelId: ref.id }, 20_000));
     } catch (error) {
+      if (wasAuto) record.autoModel = true;
       if (previous) record.model = previous;
       else delete record.model;
       this.stateStore.save();
@@ -263,10 +280,16 @@ export class AgentManager {
     const record = sessionId ? findSession(chat, sessionId) : getActiveSession(chat);
     if (record) {
       const live = await this.ensureLive(chatId, record);
-      const result = await live.proc.request<{ models?: RpcModel[] }>({ type: "get_available_models" }, 25_000);
+      const result = await this.withOperation(live, () => live.proc.request<{ models?: RpcModel[] }>({ type: "get_available_models" }, 25_000));
       return (result?.models ?? []).filter((model) => model && typeof model.provider === "string" && typeof model.id === "string");
     }
-    const cwd = resolveExistingCwd(chat.lastCwd || this.configStore.data.defaultCwd);
+    const result = await this.probe<{ models?: RpcModel[] }>(chat.lastCwd, "get_available_models");
+    return (result?.models ?? []).filter((model) => model && typeof model.provider === "string" && typeof model.id === "string");
+  }
+
+  private async probe<T>(cwd: string, type: "get_state" | "get_available_models"): Promise<T> {
+    this.assertOpen();
+    this.checkCwd(cwd);
     const proc = this.processFactory({
       command: this.configStore.data.piCommand,
       args: [...this.configStore.data.piArgs, "--mode", "rpc", "--no-session"],
@@ -275,11 +298,13 @@ export class AgentManager {
       stopGraceMs: 1200,
       logger: this.logger,
     });
+    this.probes.add(proc);
     try {
       await proc.start();
-      const result = await proc.request<{ models?: RpcModel[] }>({ type: "get_available_models" }, 25_000);
-      return (result?.models ?? []).filter((model) => model && typeof model.provider === "string" && typeof model.id === "string");
+      this.assertOpen();
+      return await proc.request<T>({ type }, 25_000);
     } finally {
+      this.probes.delete(proc);
       await proc.stop().catch(() => undefined);
     }
   }
@@ -307,6 +332,7 @@ export class AgentManager {
   async prompt(chatId: string, sessionId: string, text: string, images: ImageInput[] | undefined, callbacks?: RunCallbacks): Promise<{ disposition: PromptDisposition }> {
     const record = this.requireSession(chatId, sessionId);
     const live = await this.ensureLive(chatId, record);
+    this.assertOpen();
     if (live.run) {
       // A run is already active (e.g. race): queue as follow-up instead of failing.
       const activeRun = live.run;
@@ -328,7 +354,10 @@ export class AgentManager {
       const result = await live.proc.request<PromptResult>({ type: "prompt", message: text, images }, PROMPT_TIMEOUT_MS);
       disposition = result?.disposition ?? "started";
     } catch (error) {
-      if (live.run === run) live.run = undefined;
+      if (live.run === run) {
+        live.run = undefined;
+        void this.evictIdle();
+      }
       throw error;
     }
 
@@ -340,6 +369,7 @@ export class AgentManager {
         this.stateStore.save();
         const snapshot = tracker.finishHandled();
         this.invokeFinish(run, snapshot);
+        void this.evictIdle();
       }
     } else {
       record.messageCount += 1;
@@ -352,6 +382,7 @@ export class AgentManager {
   async followUp(chatId: string, sessionId: string, text: string, images?: ImageInput[]): Promise<{ disposition: PromptDisposition }> {
     const record = this.requireSession(chatId, sessionId);
     const live = await this.ensureLive(chatId, record);
+    this.assertOpen();
     const activeRun = live.run;
     if (!activeRun) throw new Error("当前会话没有正在运行的任务");
     const result = await live.proc.request<{ disposition: PromptDisposition }>({ type: "follow_up", message: text, images }, FOLLOW_UP_TIMEOUT_MS);
@@ -361,6 +392,46 @@ export class AgentManager {
       activeRun.callbacks?.onUpdate?.(activeRun.tracker.snapshot);
     }
     return { disposition: result?.disposition ?? "queued" };
+  }
+
+  /** A temporarily idle process can still be serving a control RPC. */
+  private async withOperation<T>(live: LiveSession, operation: () => Promise<T>): Promise<T> {
+    live.operations++;
+    try {
+      return await operation();
+    } finally {
+      live.operations--;
+      void this.evictIdle();
+    }
+  }
+
+  /** Never hand off the next prompt until both the RPC and the old run have finished. */
+  async interrupt(chatId: string, sessionId: string): Promise<void> {
+    this.assertOpen();
+    const live = this.live.get(sessionId);
+    if (!live?.run || live.chatId !== chatId) return;
+    const run = live.run;
+    await this.withOperation(live, () => this.abortAndClear(live, run));
+  }
+
+  private async abortAndClear(live: LiveSession, run: RunContext): Promise<void> {
+    const settled = new Promise<void>((resolve) => { run.onSettled = resolve; });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("等待 Pi 停止超时")), 30_000);
+      });
+      await Promise.race([
+        timeout,
+        Promise.all([settled, live.proc.request({ type: "abort" }, 30_000)]),
+      ]);
+      this.assertOpen();
+      // An aborted Pi run can leave follow-ups queued for the next prompt.
+      if (live.proc.isAlive()) await live.proc.request({ type: "clear_queue" }, 5000);
+    } finally {
+      clearTimeout(timer);
+      delete run.onSettled;
+    }
   }
 
   /** Request an abort of the active run. Returns false when nothing is running. */
@@ -378,12 +449,13 @@ export class AgentManager {
     const record = this.requireSession(chatId, sessionId);
     const live = await this.ensureLive(chatId, record);
     if (live.run) throw new Error("当前会话有任务正在运行，请先停止任务（/stop）再压缩上下文");
-    await live.proc.request({ type: "compact" }, 120_000);
+    await this.withOperation(live, () => live.proc.request({ type: "compact" }, 120_000));
   }
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     const entries = [...this.live.values()];
+    const probes = [...this.probes].map((proc) => proc.stop().catch(() => undefined));
     for (const live of entries) {
       if (live.run && live.proc.isAlive()) {
         const run = live.run;
@@ -393,7 +465,7 @@ export class AgentManager {
         void live.proc.request({ type: "abort" }, 500).catch(() => undefined);
       }
     }
-    await Promise.all(entries.map((live) => this.stopLive(live)));
+    await Promise.all([...probes, ...entries.map((live) => this.stopLive(live))]);
     this.live.clear();
   }
 
@@ -401,18 +473,20 @@ export class AgentManager {
   // Process lifecycle
   // ---------------------------------------------------------------------------
 
-  /**
-   * Persisted sessions may point to a directory that no longer exists (e.g. an old project
-   * folder). Fall back to the home directory, persist the healed path and drop any idle Pi
-   * process that was started in the old directory, instead of failing every prompt.
-   */
+  private checkCwd(cwd: string): void {
+    const check = validateDirectory(cwd, { allowedRoots: this.configStore.data.allowedRoots });
+    if (!check.ok) throw new Error(check.error ?? "工作目录不可用");
+  }
+
   private async healMissingCwd(chatId: string, record: SessionRecord): Promise<void> {
-    if (isDirectoryPath(record.cwd)) return;
+    const { allowedRoots } = this.configStore.data;
+    if (validateDirectory(record.cwd, { allowedRoots }).ok) return;
     const existing = this.live.get(record.id);
     // Keep an in-flight run on its process; the cwd is healed on the next prompt.
     if (existing?.run) return;
-    const fallback = resolveExistingCwd(undefined);
-    this.logger.warn(`会话 ${record.id} 的工作目录不存在，已回退到主目录：${record.cwd} → ${fallback}`);
+    const fallback = gatewayCwd(undefined, allowedRoots);
+    this.checkCwd(fallback);
+    this.logger.warn(`会话 ${record.id} 的工作目录不可用，已回退到${allowedRoots.length ? "允许的目录" : "主目录"}：${record.cwd} → ${fallback}`);
     if (existing) await this.stopLive(existing);
     record.cwd = fallback;
     const chat = this.stateStore.getChat(chatId);
@@ -421,7 +495,9 @@ export class AgentManager {
   }
 
   private async ensureLive(chatId: string, record: SessionRecord): Promise<LiveSession> {
+    this.assertOpen();
     await this.healMissingCwd(chatId, record);
+    this.assertOpen();
     const existing = this.live.get(record.id);
     if (existing) {
       if (existing.proc.isAlive() || existing.starting) {
@@ -439,6 +515,7 @@ export class AgentManager {
     }
 
     const config = this.configStore.data;
+    this.checkCwd(record.cwd);
     const args = [...config.piArgs, "--mode", "rpc"];
     if (record.piSessionFile) {
       args.push("--session", record.piSessionFile);
@@ -460,13 +537,14 @@ export class AgentManager {
       proc,
       lastUsedAt: this.now(),
       unsubscribers: [],
+      operations: 0,
     };
     live.unsubscribers.push(proc.onEvent((event) => this.onProcessEvent(live, event)));
     live.unsubscribers.push(proc.onExit((info) => this.onProcessExit(live, info)));
     live.unsubscribers.push(proc.onExtensionUiRequest((request) => this.onExtensionUiRequest(live, request)));
     this.live.set(record.id, live);
 
-    live.starting = this.startLive(live);
+    live.starting = this.startLive(live).then(() => this.evictIdle(record.id));
     try {
       await live.starting;
     } catch (error) {
@@ -476,7 +554,7 @@ export class AgentManager {
     } finally {
       live.starting = undefined;
     }
-    await this.evictIdle(record.id);
+    this.assertOpen();
     return live;
   }
 
@@ -495,11 +573,20 @@ export class AgentManager {
       throw new Error(`Pi 会话启动失败：${error instanceof Error ? error.message : String(error)}`);
     }
 
+    const resumed = Boolean(record.piSessionFile);
     if (state.sessionFile) record.piSessionFile = state.sessionFile;
 
     // `messageCount` on our records counts accepted prompts in this gateway (kept in state.json),
     // so it stays consistent across Pi process restarts and does not jump when Pi reports raw message counts.
-    const desired = record.model ?? (record.messageCount === 0 ? this.configStore.data.defaultModel ?? undefined : undefined);
+    let desired = record.model ?? (record.messageCount === 0 && !record.autoModel ? this.configStore.data.defaultModel ?? undefined : undefined);
+    if (record.autoModel && resumed) {
+      // --session restores the previously selected model. Ask a fresh Pi for its actual default.
+      const fresh = await this.probe<RpcSessionState>(record.cwd, "get_state");
+      if (!fresh.model?.id || !fresh.model.provider || fresh.model.id === "unknown" || fresh.model.provider === "unknown") {
+        throw new Error("Pi 未能自动选择模型，请使用 /model 指定模型");
+      }
+      desired = fresh.model;
+    }
     if (desired) {
       try {
         const model = await proc.request<RpcModel>({ type: "set_model", provider: desired.provider, modelId: desired.id }, 20_000);
@@ -515,6 +602,7 @@ export class AgentManager {
       if (!isPlaceholder) record.model = { provider: state.model.provider, id: state.model.id };
     }
 
+    if (record.model) delete record.autoModel;
     if (state.sessionName !== record.name) {
       try {
         await proc.request({ type: "set_session_name", name: record.name }, 10_000);
@@ -553,11 +641,12 @@ export class AgentManager {
     });
   }
 
-  private async evictIdle(keepSessionId: string): Promise<void> {
+  private async evictIdle(keepSessionId?: string): Promise<void> {
+    if (this.shuttingDown) return;
     const max = this.configStore.data.maxLiveSessions;
     while (this.live.size > max) {
       const candidates = [...this.live.values()]
-        .filter((live) => live.sessionId !== keepSessionId && !live.run && !live.starting)
+        .filter((live) => live.sessionId !== keepSessionId && !live.run && !live.starting && live.operations === 0)
         .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
       const victim = candidates[0];
       if (!victim) break;
@@ -576,6 +665,7 @@ export class AgentManager {
       live.lastUsedAt = this.now();
       this.stateStore.save();
       this.invokeFinish(run, snapshot);
+      void this.evictIdle();
       return;
     }
     if (changed) {
@@ -624,6 +714,7 @@ export class AgentManager {
   }
 
   private invokeFinish(run: RunContext, snapshot: RunSnapshot): void {
+    run.onSettled?.();
     try {
       const maybePromise = run.callbacks?.onFinish?.(snapshot);
       if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === "function") {

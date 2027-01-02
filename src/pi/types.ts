@@ -65,6 +65,7 @@ export type RpcCommandBody =
   | { type: "follow_up"; message: string; images?: ImageInput[] }
   | { type: "steer"; message: string; images?: ImageInput[] }
   | { type: "abort" }
+  | { type: "clear_queue" }
   | { type: "get_state" }
   | { type: "set_model"; provider: string; modelId: string }
   | { type: "get_available_models" }
