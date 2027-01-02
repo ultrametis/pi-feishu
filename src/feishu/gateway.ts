@@ -15,7 +15,7 @@ import {
 import type { AgentManager } from "../pi/agent-manager.js";
 import type { ImageInput, RpcModel } from "../pi/types.js";
 import type { RunSnapshot } from "../pi/run-state.js";
-import { errorMessage, inlineCode, isPathInside, resolveUserPath, validateDirectory } from "../util/text.js";
+import { errorMessage, inlineCode, isDirectoryPath, isPathInside, resolveExistingCwd, resolveUserPath, validateDirectory } from "../util/text.js";
 import type { Logger } from "../util/logger.js";
 import {
   SESSIONS_PAGE_SIZE,
@@ -105,6 +105,9 @@ export class PiFeishuGateway {
     this.transport.onCardAction((event) => this.onCardAction(event));
     this.transport.onBotAdded((event) => this.onBotAdded(event));
     this.transport.onError((error) => this.logger.warn(`飞书通道错误：${errorMessage(error)}`));
+    if (!isDirectoryPath(this.config.defaultCwd)) {
+      this.logger.warn(`配置的初始默认工作目录不存在，已回退到主目录：${this.config.defaultCwd} → ${resolveExistingCwd(undefined)}`);
+    }
     await this.transport.connect();
     this.logger.info(`飞书机器人已连接${this.transport.botName ? `：${this.transport.botName}` : ""}`);
   }
@@ -225,7 +228,7 @@ export class PiFeishuGateway {
     const chat = this.manager.ensureChat(event.chatId, "group");
     const card = buildWelcomeCard(this.transport.botName ?? this.config.botName, chat, {
       defaultModel: this.config.defaultModel,
-      defaultCwd: this.config.defaultCwd,
+      defaultCwd: this.effectiveDefaultCwd,
     });
     this.runBackground(async () => {
       try {
@@ -426,12 +429,6 @@ export class PiFeishuGateway {
       active = sorted[0]
         ? this.manager.switchSession(chat.chatId, sorted[0].id, { preservePending: true })
         : this.manager.createSession(chat.chatId, { preservePending: true });
-    }
-    if (!fs.existsSync(active.cwd)) {
-      await this.replyMain(message, chat, {
-        error: `工作目录不存在：${inlineCode(active.cwd)}。请点击「工作目录」或发送 \`/cwd <路径>\` 重新设置。`,
-      });
-      return false;
     }
     const promptText = rawText || "请查看并处理这张图片。";
 
@@ -989,10 +986,18 @@ export class PiFeishuGateway {
     return { error: `未找到会话：${target}` };
   }
 
-  /** Relative cwd inputs are resolved against the active session's directory (or the chat default). */
+  /** Configured initial directory, or the home directory when the configured one was deleted. */
+  private get effectiveDefaultCwd(): string {
+    return resolveExistingCwd(this.config.defaultCwd);
+  }
+
+  /** Relative cwd inputs are resolved against the first existing directory among session / chat / config cwd. */
   private cwdBaseDir(chat: ChatState): string {
     const active = getActiveSession(chat);
-    return active?.cwd ?? chat.lastCwd ?? this.config.defaultCwd;
+    for (const candidate of [active?.cwd, chat.lastCwd, this.config.defaultCwd]) {
+      if (isDirectoryPath(candidate)) return candidate!;
+    }
+    return resolveExistingCwd(undefined);
   }
 
   private validateCwdInput(chat: ChatState, rawPath: string): ReturnType<typeof validateDirectory> {
@@ -1115,7 +1120,7 @@ export class PiFeishuGateway {
 
   private mainCard(chat: ChatState, options: { banner?: string; error?: string } = {}): Card {
     return buildMainMenuCard(chat, {
-      config: this.config,
+      config: { ...this.config, defaultCwd: this.effectiveDefaultCwd },
       running: this.isChatRunning(chat),
       now: this.now(),
       ...(options.banner ? { banner: options.banner } : {}),
@@ -1135,7 +1140,7 @@ export class PiFeishuGateway {
   private cwdCard(chat: ChatState, options: { banner?: string; error?: string } = {}): Card {
     const active = getActiveSession(chat);
     return buildCwdCard(chat, {
-      defaultCwd: this.config.defaultCwd,
+      defaultCwd: this.effectiveDefaultCwd,
       allowedRoots: this.config.allowedRoots,
       running: Boolean(active && this.manager.isRunning(active.id)),
       ...(options.banner ? { banner: options.banner } : {}),

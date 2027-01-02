@@ -398,7 +398,8 @@ pi-feishu doctor
 | 飞书里发消息没反应 | 是否已发布应用且你在可用范围；群聊是否 `@机器人`；是否被 `allowedOpenIds` 拦截（日志会记录）；应用后台事件订阅是否为长连接 |
 | 卡片显示「无法获取模型列表」 | 在终端运行 `pi` 确认已 `/login` 或配置 provider；`/model auto` 后可让 Pi 自动选择 |
 | 卡片显示「无法使用模型 provider/id」 | 默认模型已失效或被删除；在「默认模型」中选择可用模型，或发 `/model auto` 清除 |
-| 提示「工作目录不存在」 | 发 `/cwd <存在的目录>`（或点击「工作目录」手动输入）；若配置了 `allowedRoots`，目录必须位于范围内 |
+| 提示「工作目录不存在」 | 仅针对手动输入的无效路径：发 `/cwd <存在的目录>`（或点击「工作目录」手动输入）；若配置了 `allowedRoots`，目录必须位于范围内。`config.json` 的 `defaultCwd` 或 `state.json` 里的旧目录被删除时，会自动回退到用户主目录并记录日志，无需手动清理 |
+| 配置/状态里的旧工作目录被删除 | 运行时自动回退到用户主目录（`~`），等待中的会话目录也会自动修正并写回 `state.json`；`config.json` 的 `defaultCwd` 会在下次 `setup` 或手动修改时更新 |
 | 修改目录/模型提示「正在运行」 | 先 `/stop` 或点击卡片上的「停止生成」 |
 | `pi-feishu start` 或 `/feishu start` 提示「已有 pi-feishu 实例正在运行」 | 同一数据目录只允许一个网关（CLI 与 Pi 扩展共享）。先停止已有 CLI/Pi 会话；若确认那个 PID 已不存在，可删除 `~/.pi/feishu/gateway.lock` 后重试 |
 | `pi install npm:pi-feishu-gateway` 后在 Pi 里没有 `/feishu` | 用 `pi list` 确认包已在列表中、`pi --help` 应出现 `--feishu` / `--no-feishu`；运行 `/feishu logs` 或查看 `~/.pi/feishu/gateway.log` |

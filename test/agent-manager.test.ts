@@ -1,5 +1,9 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { stateFilePath } from "../src/config.js";
+import { StateStore } from "../src/state.js";
 import type { RunSnapshot } from "../src/pi/run-state.js";
 import { emitTextRun, createTestWorld, type TestWorld } from "./helpers/world.js";
 
@@ -290,18 +294,45 @@ describe("AgentManager", () => {
     expect(await world.manager.deleteSession("chat-1", "missing")).toBe(false);
   });
 
-  it("rejects prompts for a missing working directory and for an unavailable default model", async () => {
+  it("rejects prompts for an unavailable default model", async () => {
     const world = makeWorld({ defaultModel: { provider: "ghost", id: "missing" } });
     const record = world.manager.createSession("chat-1");
     await expect(world.manager.prompt("chat-1", record.id, "hi")).rejects.toThrow(/无法使用模型 ghost\/missing/);
     expect(world.manager.liveCount()).toBe(0);
     expect(world.fake.instances[0]!.stopCount).toBe(1);
+  });
 
-    const missingDir = makeWorld();
-    const session = missingDir.manager.createSession("chat-2");
-    session.cwd = `${missingDir.projectDir}\\does-not-exist`;
-    await expect(missingDir.manager.prompt("chat-2", session.id, "hi")).rejects.toThrow(/工作目录不存在/);
-    expect(missingDir.fake.instances).toHaveLength(0);
+  it("falls back to the home directory when a persisted session cwd was deleted", async () => {
+    const world = makeWorld({ behavior: { onPrompt: (proc) => emitTextRun(proc, "ok") } });
+    const session = world.manager.createSession("chat-2");
+    const deleted = path.join(world.dir, "pi-plugin-deleted");
+    session.cwd = deleted;
+    world.manager.ensureChat("chat-2").lastCwd = deleted;
+    world.stateStore.save();
+
+    await world.manager.prompt("chat-2", session.id, "hi");
+    expect(session.cwd).toBe(os.homedir());
+    expect(world.manager.ensureChat("chat-2").lastCwd).toBe(os.homedir());
+    expect(world.fake.instances).toHaveLength(1);
+    expect(world.fake.instances[0]!.options.cwd).toBe(os.homedir());
+    expect(world.logs.some((line) => line.includes("已回退到主目录"))).toBe(true);
+
+    const reloaded = new StateStore(stateFilePath(world.home));
+    expect(reloaded.getChat("chat-2")?.sessions[0]?.cwd).toBe(os.homedir());
+    expect(reloaded.getChat("chat-2")?.lastCwd).toBe(os.homedir());
+  });
+
+  it("falls back to home for new chats and sessions when config.defaultCwd was deleted", async () => {
+    const world = makeWorld({ behavior: { onPrompt: (proc) => emitTextRun(proc, "ok") } });
+    const deleted = path.join(world.dir, "pi-plugin-deleted");
+    world.configStore.data.defaultCwd = deleted;
+    world.configStore.save();
+
+    const chat = world.manager.ensureChat("fresh-chat");
+    expect(chat.lastCwd).toBe(os.homedir());
+    const record = world.manager.createSession("fresh-chat");
+    expect(record.cwd).toBe(os.homedir());
+    expect(record.name).toContain(path.basename(os.homedir()));
   });
 
   it("surfaces process spawn failures without leaving a live entry behind", async () => {

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 /** Collapse text to a single line and cap its length for inline display. */
@@ -66,6 +67,26 @@ export function resolveUserPath(input: string, baseDir = process.cwd(), homeDir 
 export function isPathInside(candidate: string, root: string): boolean {
   const relative = path.relative(path.resolve(root), path.resolve(candidate));
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+/** True when `dir` currently exists and is a directory. */
+export function isDirectoryPath(dir: string | undefined | null): boolean {
+  if (!dir) return false;
+  try {
+    return fs.statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Return `preferred` when it is an existing directory, otherwise fall back to the user's
+ * home directory (the same rule pi-gateway uses) so stale config/state never blocks the bot.
+ */
+export function resolveExistingCwd(preferred?: string | null, homeDir: string = os.homedir()): string {
+  if (preferred && isDirectoryPath(preferred)) return preferred;
+  if (homeDir && isDirectoryPath(homeDir)) return homeDir;
+  return process.cwd();
 }
 
 export interface DirectoryCheck {

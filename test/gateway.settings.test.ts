@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { cardText, cardTitle } from "./helpers/fake-transport.js";
@@ -168,6 +169,41 @@ describe("PiFeishuGateway — working directory", () => {
     expect(plain(lastCard(world))).toContain("其他成员发起");
     await send(world, "取消");
     expect(chat().pending).toBeUndefined();
+  });
+});
+
+describe("PiFeishuGateway — stale cwd fallback", () => {
+  it("falls back to the home directory instead of erroring when config/state point to a deleted dir", async () => {
+    const world = await makeWorld({ behavior: { onPrompt: (proc, command) => emitTextRun(proc, `reply:${command.message}`) } });
+    const deleted = path.join(world.dir, "pi-plugin-deleted");
+    world.configStore.data.defaultCwd = deleted;
+    world.configStore.save();
+    // Simulate the old state.json whose chat lastCwd and session both pointed at the deleted dir.
+    const seeded = world.manager.ensureChat("oc_chat_1");
+    seeded.lastCwd = deleted;
+    seeded.sessions.push({ id: "s-old", name: "旧会话", cwd: deleted, createdAt: 1, updatedAt: 2, messageCount: 0 });
+    seeded.activeSessionId = "s-old";
+    world.stateStore.save();
+
+    await send(world, "hello");
+    const runId = lastCardId(world);
+    await waitForTitle(world, runId, "Pi · 已完成");
+    await world.gateway.idle();
+
+    expect(plain(world.transport.latestCards.get(runId))).toContain("reply:hello");
+    expect(world.transport.latestCards.get(runId)).toBeDefined();
+    expect(world.transport.cards.some((card) => cardText(card.card).includes("工作目录不存在"))).toBe(false);
+    const chat = world.manager.ensureChat("oc_chat_1");
+    expect(chat.lastCwd).toBe(os.homedir());
+    expect(chat.sessions[0]!.cwd).toBe(os.homedir());
+    expect(world.fake.instances[0]!.options.cwd).toBe(os.homedir());
+
+    // Menus and relative /cwd resolution use the healed directory.
+    await send(world, "/cwd");
+    const cwdCard = lastCard(world);
+    expect(cardTitle(cwdCard)).toBe("工作目录");
+    expect(plain(cwdCard)).toContain(os.homedir());
+    expect(plain(cwdCard)).not.toContain(deleted);
   });
 });
 

@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import path from "node:path";
 import type { ConfigStore, ModelRef } from "../config.js";
 import {
@@ -11,7 +10,7 @@ import {
   type StateStore,
 } from "../state.js";
 import type { Logger } from "../util/logger.js";
-import { truncateInline } from "../util/text.js";
+import { isDirectoryPath, resolveExistingCwd, truncateInline } from "../util/text.js";
 import { PiRpcError, type ExtensionUiRequest, type ImageInput, type PiAgentProcess, type PiProcessExit, type PiProcessFactory, type PromptResult, type RpcModel, type RpcSessionState } from "./types.js";
 import { spawnPiProcess } from "./process.js";
 import { RunTracker, isTerminalPhase, type RunSnapshot } from "./run-state.js";
@@ -85,7 +84,14 @@ export class AgentManager {
   // ---------------------------------------------------------------------------
 
   ensureChat(chatId: string, chatType?: "p2p" | "group"): ChatState {
-    return this.stateStore.ensureChat(chatId, { chatType, defaultCwd: this.configStore.data.defaultCwd });
+    const defaultCwd = resolveExistingCwd(this.configStore.data.defaultCwd);
+    const chat = this.stateStore.ensureChat(chatId, { chatType, defaultCwd });
+    if (!isDirectoryPath(chat.lastCwd)) {
+      this.logger.warn(`聊天默认工作目录不存在，已回退到主目录：${chat.lastCwd} → ${defaultCwd}`);
+      chat.lastCwd = defaultCwd;
+      this.stateStore.save();
+    }
+    return chat;
   }
 
   getActiveSession(chatId: string): SessionRecord | undefined {
@@ -122,7 +128,12 @@ export class AgentManager {
 
   createSession(chatId: string, options: { name?: string; cwd?: string; model?: ModelRef; preservePending?: boolean } = {}): SessionRecord {
     const chat = this.ensureChat(chatId);
-    const cwd = path.resolve(options.cwd ?? chat.lastCwd ?? this.configStore.data.defaultCwd);
+    const requestedCwd = path.resolve(options.cwd ?? chat.lastCwd ?? this.configStore.data.defaultCwd);
+    let cwd = requestedCwd;
+    if (!isDirectoryPath(cwd)) {
+      cwd = resolveExistingCwd(undefined);
+      this.logger.warn(`工作目录不存在，回退到主目录：${requestedCwd} → ${cwd}`);
+    }
     const now = this.now();
     const record: SessionRecord = {
       id: nextSessionId(chat),
@@ -255,7 +266,7 @@ export class AgentManager {
       const result = await live.proc.request<{ models?: RpcModel[] }>({ type: "get_available_models" }, 25_000);
       return (result?.models ?? []).filter((model) => model && typeof model.provider === "string" && typeof model.id === "string");
     }
-    const cwd = chat.lastCwd || this.configStore.data.defaultCwd;
+    const cwd = resolveExistingCwd(chat.lastCwd || this.configStore.data.defaultCwd);
     const proc = this.processFactory({
       command: this.configStore.data.piCommand,
       args: [...this.configStore.data.piArgs, "--mode", "rpc", "--no-session"],
@@ -295,9 +306,6 @@ export class AgentManager {
 
   async prompt(chatId: string, sessionId: string, text: string, images: ImageInput[] | undefined, callbacks?: RunCallbacks): Promise<{ disposition: PromptDisposition }> {
     const record = this.requireSession(chatId, sessionId);
-    if (!fs.existsSync(record.cwd)) {
-      throw new Error(`工作目录不存在：${record.cwd}。请用 /cwd <路径> 重新设置工作目录。`);
-    }
     const live = await this.ensureLive(chatId, record);
     if (live.run) {
       // A run is already active (e.g. race): queue as follow-up instead of failing.
@@ -393,7 +401,27 @@ export class AgentManager {
   // Process lifecycle
   // ---------------------------------------------------------------------------
 
+  /**
+   * Persisted sessions may point to a directory that no longer exists (e.g. an old project
+   * folder). Fall back to the home directory, persist the healed path and drop any idle Pi
+   * process that was started in the old directory, instead of failing every prompt.
+   */
+  private async healMissingCwd(chatId: string, record: SessionRecord): Promise<void> {
+    if (isDirectoryPath(record.cwd)) return;
+    const existing = this.live.get(record.id);
+    // Keep an in-flight run on its process; the cwd is healed on the next prompt.
+    if (existing?.run) return;
+    const fallback = resolveExistingCwd(undefined);
+    this.logger.warn(`会话 ${record.id} 的工作目录不存在，已回退到主目录：${record.cwd} → ${fallback}`);
+    if (existing) await this.stopLive(existing);
+    record.cwd = fallback;
+    const chat = this.stateStore.getChat(chatId);
+    if (chat) chat.lastCwd = fallback;
+    this.stateStore.save();
+  }
+
   private async ensureLive(chatId: string, record: SessionRecord): Promise<LiveSession> {
+    await this.healMissingCwd(chatId, record);
     const existing = this.live.get(record.id);
     if (existing) {
       if (existing.proc.isAlive() || existing.starting) {
