@@ -1,5 +1,7 @@
 # pi-feishu
 
+> npm 包名：`pi-feishu-gateway` · 安装后的命令：`pi-feishu`
+
 把 [Pi](https://pi.dev) 编程智能体接到飞书 / Lark 的机器人网关。
 
 在飞书里直接给机器人发任务，就能远程驱动本机的 Pi 写代码、改项目、跑命令；所有会话状态、工作目录和模型都可以在对话里通过**交互式卡片菜单**管理。
@@ -28,6 +30,8 @@
 如果本机已安装 Pi（`pi --version` 可用），可以直接把 `pi-feishu` 作为 Pi 包安装：
 
 ```bash
+pi install npm:pi-feishu-gateway
+# 或从 GitHub 安装最新主分支：
 pi install git:github.com/ultrametis/pi-feishu
 # 或：pi install https://github.com/ultrametis/pi-feishu
 ```
@@ -63,10 +67,11 @@ pi install git:github.com/ultrametis/pi-feishu
   ```bash
   pi list
   pi update --extensions
-  pi remove git:github.com/ultrametis/pi-feishu
+  pi remove npm:pi-feishu-gateway
+  # 如果是通过 git 来源安装的：pi remove git:github.com/ultrametis/pi-feishu
   ```
-- 也可以不写入设置，单次体验：`pi -e git:github.com/ultrametis/pi-feishu`。
-- Pi 包通过 GitHub 克隆并执行 `npm install --omit=dev` 安装运行时依赖；扩展直接由 Pi 的 TypeScript 加载器加载，无需预先构建。当前未发布到 npm，因此使用 `git:` 或 GitHub URL 来源（`package.json` 已声明 `pi-package` 关键字与 `pi` 清单，发布到 npm 后可用 `pi install npm:pi-feishu`）。
+- 也可以不写入设置，单次体验：`pi -e npm:pi-feishu-gateway`。
+- npm 安装由 npm 下载并安装 `dependencies`；git 来源由 Pi 克隆仓库并执行 `npm install --omit=dev`。扩展直接由 Pi 的 TypeScript 加载器加载，无需预先构建；`package.json` 已声明 `pi-package` 关键字与 `pi` 清单。
 
 ## 一行命令安装
 
@@ -154,6 +159,12 @@ $env:PI_FEISHU_REF='v0.0.1'; $env:PI_FEISHU_NPM_REGISTRY='https://registry.npmmi
 已有 Pi 时可用上面的[通过 Pi 安装](#通过-pi-安装pi-install)；不希望依赖 Pi 运行时，可用[一行命令安装](#一行命令安装)（独立 CLI，可后台常驻）。也可以从本地源码安装：
 
 ```bash
+npm install -g pi-feishu-gateway
+```
+
+或者从源码安装：
+
+```bash
 git clone https://github.com/ultrametis/pi-feishu.git
 cd pi-feishu
 npm install
@@ -161,7 +172,7 @@ npm run build
 npm link          # 或 npm install -g .
 ```
 
-> 不想全局安装时，把下文的 `pi-feishu` 换成 `node dist/cli.js` 即可；也可以直接安装打包好的本地包：`npm install -g ./pi-feishu-0.0.1.tgz`。
+> 不想全局安装时，把下文的 `pi-feishu` 换成 `node dist/cli.js` 即可；也可以直接安装打包好的本地包：`npm install -g ./pi-feishu-gateway-0.0.1.tgz`。
 
 ### 2. 一条链接创建机器人
 
@@ -389,13 +400,13 @@ pi-feishu doctor
 | 提示「工作目录不存在」 | 发 `/cwd <存在的目录>`（或点击「工作目录」手动输入）；若配置了 `allowedRoots`，目录必须位于范围内 |
 | 修改目录/模型提示「正在运行」 | 先 `/stop` 或点击卡片上的「停止生成」 |
 | `pi-feishu start` 或 `/feishu start` 提示「已有 pi-feishu 实例正在运行」 | 同一数据目录只允许一个网关（CLI 与 Pi 扩展共享）。先停止已有 CLI/Pi 会话；若确认那个 PID 已不存在，可删除 `~/.pi/feishu/gateway.lock` 后重试 |
-| `pi install` 后在 Pi 里没有 `/feishu` | 用 `pi list` 确认包已在列表中、`pi --help` 应出现 `--feishu` / `--no-feishu`；运行 `/feishu logs` 或查看 `~/.pi/feishu/gateway.log` |
+| `pi install npm:pi-feishu-gateway` 后在 Pi 里没有 `/feishu` | 用 `pi list` 确认包已在列表中、`pi --help` 应出现 `--feishu` / `--no-feishu`；运行 `/feishu logs` 或查看 `~/.pi/feishu/gateway.log` |
 | Windows 上提示找不到 `pi` | 确认 `where pi` 能找到；或在 `config.json` 中把 `piCommand` 设为 `pi.cmd` / 可执行文件的绝对路径 |
 
 ## 已知边界
 
 - 扩展的阻塞式交互对话框目前只会自动取消，不会在飞书卡片里让你选择「允许/拒绝」。
-- `pi install` 模式由 Pi TUI 进程托管，退出 Pi 后机器人即下线；需要 7×24 常驻请使用独立 CLI（`pi-feishu start`）。`pi-feishu` 目前仅支持从 GitHub git 来源 `pi install`，尚未发布到 npm。
+- `pi install` 模式由 Pi TUI 进程托管，退出 Pi 后机器人即下线；需要 7×24 常驻请使用独立 CLI（`pi-feishu start`）。Pi 包可通过 `npm:pi-feishu-gateway` 或 GitHub git 来源安装。
 - 暂不支持把文件、音频、视频作为输入发送给 Pi；图片支持最多 4 张、每张 ≤ 8 MB。
 - 飞书控制台菜单是**消息内交互卡片**，不会修改输入框上方的机器人持久菜单。
 - 每个活跃会话对应一个 Pi 子进程；同时运行大量会话（超过 `maxLiveSessions` 且都在执行）时会有相应的内存占用。

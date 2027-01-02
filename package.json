@@ -1,9 +1,17 @@
 {
-  "name": "pi-feishu",
+  "name": "pi-feishu-gateway",
   "version": "0.0.1",
-  "description": "把 Pi 编程智能体接入飞书的机器人网关：一条链接创建机器人、交互式卡片菜单、多会话、流式输出、工作目录与默认模型管理。",
+  "description": "把 Pi 编程智能体接入飞书的机器人网关：一条链接创建机器人、交互式卡片菜单、多会话、流式输出、工作目录与默认模型管理；同时可作为 Pi 扩展通过 /feishu 管理。",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ultrametis/pi-feishu.git"
+  },
+  "homepage": "https://github.com/ultrametis/pi-feishu#readme",
+  "bugs": {
+    "url": "https://github.com/ultrametis/pi-feishu/issues"
+  },
   "bin": {
     "pi-feishu": "dist/cli.js"
   },
@@ -34,6 +42,7 @@
     "build": "tsc -p tsconfig.json && node scripts/postbuild.mjs",
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js start",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.extension.json",
     "test": "vitest run",
     "test:watch": "vitest",
