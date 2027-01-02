@@ -15,7 +15,7 @@ export interface SessionRecord {
   messageCount: number;
 }
 
-export type PendingInputKind = "cwd" | "rename";
+export type PendingInputKind = "cwd" | "mkdir" | "rename";
 
 export interface PendingInput {
   kind: PendingInputKind;
@@ -170,7 +170,7 @@ export class StateStore {
     if (raw.pending && typeof raw.pending === "object") {
       const pending = raw.pending as Partial<PendingInput>;
       if (
-        (pending.kind === "cwd" || pending.kind === "rename") &&
+        (pending.kind === "cwd" || pending.kind === "mkdir" || pending.kind === "rename") &&
         typeof pending.operatorId === "string" &&
         typeof pending.expiresAt === "number" &&
         pending.expiresAt > Date.now()

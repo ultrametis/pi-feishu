@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { cardText, cardTitle } from "./helpers/fake-transport.js";
 import { buttons, click, findButton, lastCard, plain, send, waitForCardText, waitForTitle } from "./helpers/gateway-helpers.js";
@@ -165,6 +167,97 @@ describe("PiFeishuGateway — working directory", () => {
     expect(chat().pending).toMatchObject({ kind: "cwd" });
     expect(plain(lastCard(world))).toContain("其他成员发起");
     await send(world, "取消");
+    expect(chat().pending).toBeUndefined();
+  });
+});
+
+describe("PiFeishuGateway — create new directory from the cwd menu", () => {
+  it("creates a directory under the active working directory and switches to it", async () => {
+    const world = await makeWorld({ behavior: { onPrompt: (proc, command) => emitTextRun(proc, `reply:${command.message}`) } });
+    const chat = () => world.manager.ensureChat("oc_chat_1");
+    await send(world, "hi");
+    const session = chat().sessions[0]!;
+    expect(session.cwd).toBe(world.projectDir);
+
+    await send(world, "/menu");
+    const menuId = lastCardId(world);
+    await click(world, { op: "nav", to: "cwd" }, { messageId: menuId });
+    const cwdCard = world.transport.latestCards.get(menuId)!;
+    expect(findButton(cwdCard, (value) => value.op === "cwd_mkdir")).toBeDefined();
+    await click(world, findButton(cwdCard, (value) => value.op === "cwd_mkdir")!, { messageId: menuId });
+    let card = world.transport.latestCards.get(menuId)!;
+    expect(cardTitle(card)).toBe("新建目录");
+    expect(plain(card)).toContain(world.projectDir);
+    expect(chat().pending).toMatchObject({ kind: "mkdir", operatorId: "ou_user_1" });
+
+    // Nested relative names are created under the current working directory.
+    await send(world, "new-project/sub");
+    const created = fs.realpathSync(path.join(world.projectDir, "new-project", "sub"));
+    expect(fs.existsSync(created)).toBe(true);
+    card = lastCard(world);
+    expect(cardTitle(card)).toBe("Pi 编程助手");
+    expect(plain(card)).toContain("已创建并切换工作目录");
+    expect(plain(card)).toContain(created);
+    expect(session.cwd).toBe(created);
+    expect(chat().lastCwd).toBe(created);
+    expect(chat().pending).toBeUndefined();
+
+    // Relative names now resolve against the newly created directory.
+    await send(world, "/menu");
+    const menuId2 = lastCardId(world);
+    await click(world, { op: "nav", to: "cwd" }, { messageId: menuId2 });
+    const cwdCard2 = world.transport.latestCards.get(menuId2)!;
+    await click(world, findButton(cwdCard2, (value) => value.op === "cwd_mkdir")!, { messageId: menuId2 });
+    await send(world, "child");
+    expect(session.cwd).toBe(fs.realpathSync(path.join(created, "child")));
+    expect(plain(lastCard(world))).toContain("已创建并切换工作目录");
+
+    // Typing an existing directory reuses it instead of failing.
+    await send(world, "/menu");
+    const menuId3 = lastCardId(world);
+    await click(world, { op: "nav", to: "cwd" }, { messageId: menuId3 });
+    const cwdCard3 = world.transport.latestCards.get(menuId3)!;
+    await click(world, findButton(cwdCard3, (value) => value.op === "cwd_mkdir")!, { messageId: menuId3 });
+    await send(world, world.projectDir2);
+    expect(session.cwd).toBe(fs.realpathSync(world.projectDir2));
+    card = lastCard(world);
+    expect(cardTitle(card)).toBe("Pi 编程助手");
+    expect(plain(card)).toContain("目录已存在");
+  });
+
+  it("rejects out-of-root or file-colliding names without creating anything and keeps the prompt open", async () => {
+    const world = await makeWorld();
+    world.configStore.data.allowedRoots = [world.projectDir];
+    world.configStore.save();
+    const chat = () => world.manager.ensureChat("oc_chat_1");
+    await send(world, "/new 受限");
+    const session = chat().sessions[0]!;
+    await send(world, "/menu");
+    const menuId = lastCardId(world);
+    await click(world, { op: "nav", to: "cwd" }, { messageId: menuId });
+    const cwdCard = world.transport.latestCards.get(menuId)!;
+    await click(world, findButton(cwdCard, (value) => value.op === "cwd_mkdir")!, { messageId: menuId });
+
+    const outside = path.join(world.dir, "escape");
+    await send(world, outside);
+    let card = lastCard(world);
+    expect(cardTitle(card)).toBe("新建目录");
+    expect(plain(card)).toContain("不在允许范围内");
+    expect(fs.existsSync(outside)).toBe(false);
+    expect(session.cwd).toBe(world.projectDir);
+    expect(chat().pending).toMatchObject({ kind: "mkdir" });
+
+    const existingFile = path.join(world.projectDir, "plain.txt");
+    fs.writeFileSync(existingFile, "x");
+    await send(world, "plain.txt");
+    card = lastCard(world);
+    expect(cardTitle(card)).toBe("新建目录");
+    expect(plain(card)).toContain("同名文件已存在");
+    expect(session.cwd).toBe(world.projectDir);
+    expect(chat().pending).toMatchObject({ kind: "mkdir" });
+
+    await send(world, "ok-child");
+    expect(session.cwd).toBe(fs.realpathSync(path.join(world.projectDir, "ok-child")));
     expect(chat().pending).toBeUndefined();
   });
 });

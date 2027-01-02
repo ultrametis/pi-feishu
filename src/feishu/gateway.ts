@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import type { ConfigStore, ModelRef, PiFeishuConfig } from "../config.js";
 import {
   PENDING_TTL_MS,
@@ -14,7 +15,7 @@ import {
 import type { AgentManager } from "../pi/agent-manager.js";
 import type { ImageInput, RpcModel } from "../pi/types.js";
 import type { RunSnapshot } from "../pi/run-state.js";
-import { errorMessage, inlineCode, validateDirectory } from "../util/text.js";
+import { errorMessage, inlineCode, isPathInside, resolveUserPath, validateDirectory } from "../util/text.js";
 import type { Logger } from "../util/logger.js";
 import {
   SESSIONS_PAGE_SIZE,
@@ -318,6 +319,29 @@ export class PiFeishuGateway {
   }
 
   private async applyPendingInput(message: IncomingMessage, chat: ChatState, pending: PendingInput, text: string): Promise<void> {
+    if (pending.kind === "mkdir") {
+      const prepared = this.prepareNewDirectory(chat, text);
+      if (!prepared.ok) {
+        // Keep waiting for a valid directory name.
+        await this.replyCard(message.chatId, buildPendingInputCard(chat, "mkdir", { error: prepared.error }), message.messageId);
+        return;
+      }
+      try {
+        const record = await this.manager.changeCwd(chat.chatId, prepared.dir);
+        delete chat.pending;
+        this.stateStore.save();
+        const banner = record
+          ? `${prepared.existed ? "✅ 目录已存在，已切换为当前工作目录" : "✅ 已创建并切换工作目录"}：${inlineCode(record.cwd)}。下次对话会在新目录中恢复当前会话。`
+          : `${prepared.existed ? "已使用已有目录" : "已创建目录"}，新会话默认目录已设为 ${inlineCode(prepared.dir)}。`;
+        await this.replyMain(message, chat, { banner });
+      } catch (error) {
+        delete chat.pending;
+        this.stateStore.save();
+        await this.replyCard(message.chatId, this.cwdCard(chat, { error: errorMessage(error) }), message.messageId);
+      }
+      return;
+    }
+
     if (pending.kind === "cwd") {
       const check = this.validateCwdInput(chat, text);
       if (!check.ok || !check.resolved) {
@@ -853,6 +877,11 @@ export class PiFeishuGateway {
         await update(buildPendingInputCard(chat, "cwd"));
         return;
       }
+      case "cwd_mkdir": {
+        this.setPending(chat, "mkdir", event.operator.openId);
+        await update(buildPendingInputCard(chat, "mkdir"));
+        return;
+      }
       case "cwd_set": {
         const path = typeof action.path === "string" ? action.path : "";
         const result = await this.applyCwd(chat, path);
@@ -961,10 +990,70 @@ export class PiFeishuGateway {
   }
 
   /** Relative cwd inputs are resolved against the active session's directory (or the chat default). */
-  private validateCwdInput(chat: ChatState, rawPath: string): ReturnType<typeof validateDirectory> {
+  private cwdBaseDir(chat: ChatState): string {
     const active = getActiveSession(chat);
-    const baseDir = active?.cwd ?? chat.lastCwd ?? this.config.defaultCwd;
-    return validateDirectory(rawPath, { allowedRoots: this.config.allowedRoots, baseDir });
+    return active?.cwd ?? chat.lastCwd ?? this.config.defaultCwd;
+  }
+
+  private validateCwdInput(chat: ChatState, rawPath: string): ReturnType<typeof validateDirectory> {
+    return validateDirectory(rawPath, { allowedRoots: this.config.allowedRoots, baseDir: this.cwdBaseDir(chat) });
+  }
+
+  /** Resolve, validate and create a directory for the "新建目录" prompt (under the current working directory). */
+  private prepareNewDirectory(chat: ChatState, rawInput: string): { ok: true; dir: string; existed: boolean } | { ok: false; error: string } {
+    const baseDir = this.cwdBaseDir(chat);
+    let target: string;
+    try {
+      target = resolveUserPath(rawInput, baseDir);
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+    if (this.isChatRunning(chat)) {
+      return { ok: false, error: "当前会话有任务正在运行，请先停止任务（/stop）再修改工作目录" };
+    }
+    // Check allowedRoots before touching the filesystem so nothing is created outside the allowed roots.
+    if (this.config.allowedRoots.length > 0 && !this.isWithinAllowedRoots(target)) {
+      return { ok: false, error: `目录不在允许范围内（allowedRoots）：${target}` };
+    }
+    let existed = true;
+    try {
+      if (!fs.existsSync(target)) {
+        existed = false;
+        fs.mkdirSync(target, { recursive: true });
+      } else if (!fs.statSync(target).isDirectory()) {
+        return { ok: false, error: `同名文件已存在：${target}` };
+      }
+    } catch (error) {
+      return { ok: false, error: `创建目录失败：${errorMessage(error)}` };
+    }
+    const check = validateDirectory(target, { allowedRoots: this.config.allowedRoots, baseDir });
+    if (!check.ok || !check.resolved) return { ok: false, error: check.error ?? "无效的目录" };
+    return { ok: true, dir: check.resolved, existed };
+  }
+
+  private isWithinAllowedRoots(target: string): boolean {
+    // Resolve symlinks on the nearest existing ancestor so a link inside a root cannot escape it.
+    let existing = target;
+    const tail: string[] = [];
+    while (!fs.existsSync(existing)) {
+      const parent = path.dirname(existing);
+      if (parent === existing) break;
+      tail.unshift(path.basename(existing));
+      existing = parent;
+    }
+    let canonical = target;
+    try {
+      canonical = path.join(fs.realpathSync(existing), ...tail);
+    } catch {
+      // Fall back to the lexical target.
+    }
+    return this.config.allowedRoots.some((root) => {
+      try {
+        return isPathInside(canonical, fs.realpathSync(resolveUserPath(root)));
+      } catch {
+        return isPathInside(canonical, path.resolve(root));
+      }
+    });
   }
 
   private async applyCwd(chat: ChatState, rawPath: string): Promise<{ ok: true; banner: string } | { ok: false; error: string }> {

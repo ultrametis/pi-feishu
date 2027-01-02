@@ -25,6 +25,7 @@ export type CardActionValue =
   | { op: "session_delete_cancel"; page?: number }
   | { op: "cwd_set"; path: string }
   | { op: "cwd_custom" }
+  | { op: "cwd_mkdir" }
   | { op: "model_set"; provider: string; id: string; page?: number }
   | { op: "model_page"; page: number }
   | { op: "model_auto" }
@@ -148,7 +149,7 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
   elements.push(markdown(lines.join("\n")));
 
   if (pending) {
-    const what = pending.kind === "cwd" ? "新的工作目录路径" : "新的会话名称";
+    const what = pending.kind === "cwd" ? "新的工作目录路径" : pending.kind === "mkdir" ? "新目录名称" : "新的会话名称";
     elements.push(markdown(`**⏳ 等待输入**：请发送${what}，或发送 \`/cancel\` 取消（5 分钟内有效）。`));
     elements.push(actions([button("取消等待输入", "default", { op: "pending_cancel" })]));
   }
@@ -283,6 +284,22 @@ export function buildPendingInputCard(chat: ChatState, kind: PendingInput["kind"
         ].join("\n"),
       ),
     );
+  } else if (kind === "mkdir") {
+    const active = getActiveSession(chat);
+    const baseDir = active?.cwd ?? chat.lastCwd;
+    elements.push(
+      markdown(
+        [
+          "请发送要新建的目录名称（例如 `my-project` 或 `~/projects/demo`）。",
+          "",
+          `将在 \`${baseDir}\` 下创建；创建成功后自动设为当前工作目录，目录已存在时会直接使用它。`,
+          "",
+          active ? `当前会话：**${active.name}**（\`${active.id}\`）\n当前目录：\`${active.cwd}\`` : `当前没有会话；新建的目录将作为本聊天新建会话的默认工作目录。`,
+          "",
+          "发送 `/cancel` 或点击下方按钮取消。",
+        ].join("\n"),
+      ),
+    );
   } else {
     const target = findSession(chat, chat.pending?.sessionId);
     elements.push(
@@ -298,7 +315,7 @@ export function buildPendingInputCard(chat: ChatState, kind: PendingInput["kind"
     );
   }
   elements.push(actions([button("取消", "default", { op: "pending_cancel" })]));
-  return baseCard(kind === "cwd" ? "修改工作目录" : "重命名会话", "blue", elements);
+  return baseCard(kind === "cwd" ? "修改工作目录" : kind === "mkdir" ? "新建目录" : "重命名会话", "blue", elements);
 }
 
 // -----------------------------------------------------------------------------
@@ -342,7 +359,8 @@ export function buildCwdCard(chat: ChatState, options: CwdCardOptions): Card {
   }
   elements.push(
     actions([
-      button("✏️ 手动输入路径", "primary", { op: "cwd_custom" }),
+      button("🆕 新建目录", "primary", { op: "cwd_mkdir" }),
+      button("✏️ 手动输入路径", "default", { op: "cwd_custom" }),
       button("返回主菜单", "default", { op: "nav", to: "main" }),
     ]),
   );
@@ -350,7 +368,7 @@ export function buildCwdCard(chat: ChatState, options: CwdCardOptions): Card {
     markdown(
       options.running
         ? "⚠️ 当前会话有任务正在运行：请先停止任务（/stop），再修改工作目录。"
-        : "修改目录会应用到当前会话；空闲的 Pi 进程会休眠，下次对话会在新目录中恢复同一会话。也可以直接发送 `/cwd <路径>`。",
+        : "修改目录会应用到当前会话；空闲的 Pi 进程会休眠，下次对话会在新目录中恢复同一会话。「新建目录」会在当前目录下创建文件夹并立即切换为工作目录。也可以直接发送 `/cwd <路径>`。",
     ),
   );
   return baseCard("工作目录", "blue", elements);
