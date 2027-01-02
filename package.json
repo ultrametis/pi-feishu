@@ -9,14 +9,22 @@
   },
   "files": [
     "dist",
+    "extensions",
+    "src",
     "README.md",
     "LICENSE"
   ],
+  "pi": {
+    "extensions": [
+      "./extensions/feishu.ts"
+    ]
+  },
   "engines": {
     "node": ">=22.19.0"
   },
   "keywords": [
     "pi",
+    "pi-package",
     "feishu",
     "lark",
     "bot",
@@ -26,7 +34,7 @@
     "build": "tsc -p tsconfig.json && node scripts/postbuild.mjs",
     "dev": "tsx src/cli.ts",
     "start": "node dist/cli.js start",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.extension.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:real": "vitest run test/real-pi.integration.test.ts"

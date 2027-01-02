@@ -55,6 +55,7 @@ describe("AgentManager", () => {
     const proc = world.fake.instances[0]!;
     expect(proc.options.cwd).toBe(world.projectDir);
     expect(proc.options.args).toEqual(["--mode", "rpc", "--name", record.name]);
+    expect(proc.options.env?.PI_FEISHU_CHILD).toBe("1");
     expect(proc.requests.map((request) => request.type)).toEqual(["get_state", "set_model", "prompt"]);
     expect(record.piSessionFile).toContain(".jsonl");
     expect(record.model).toEqual({ provider: "anthropic", id: "claude-sonnet" });

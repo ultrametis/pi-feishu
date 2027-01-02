@@ -23,6 +23,51 @@
 - **图片输入**：支持直接发送图片（或图文消息），下载后作为 Pi 的图片输入传给模型。
 - **访问控制**：`allowedOpenIds` 限制使用者，`allowedRoots` 限制可切换的目录范围；默认单聊开放、群聊必须 `@机器人`。
 
+## 通过 Pi 安装（pi install）
+
+如果本机已安装 Pi（`pi --version` 可用），可以直接把 `pi-feishu` 作为 Pi 包安装：
+
+```bash
+pi install git:github.com/ultrametis/pi-feishu
+# 或：pi install https://github.com/ultrametis/pi-feishu
+```
+
+安装后 `pi-feishu` 会作为 Pi 扩展加载到 Pi 会话中：
+
+- 运行 `pi` 进入 TUI：如果 `~/.pi/feishu/config.json` 已存在，**自动连接飞书机器人**并在底部状态栏显示 `Feishu: 在线`；尚未配置则显示 `Feishu: 未配置`
+- 在 Pi 里输入 `/feishu` 管理机器人：
+
+| 命令 | 作用 |
+| --- | --- |
+| `/feishu status` | 查看连接状态、机器人、App ID、默认目录/模型、日志与锁文件 |
+| `/feishu setup` | 在 Pi 内通过一条链接创建机器人（自动打开授权页；`--force` 覆盖已有配置；`--no-open` 不自动开浏览器） |
+| `/feishu setup --cancel` | 取消正在进行的创建流程 |
+| `/feishu start` / `/feishu stop` | 手动启动 / 停止网关 |
+| `/feishu open` | 在浏览器中打开机器人对话 |
+| `/feishu logs [行数]` | 查看最近的网关日志（默认 20 行） |
+| `/feishu help` | 命令与参数说明 |
+
+启动参数与环境变量：
+
+- `pi --no-feishu`：本次运行不自动连接（之后仍可 `/feishu start`）
+- `pi --feishu`：即使 `PI_FEISHU_AUTOSTART=0` 也强制自动连接（需已配置）
+- `PI_FEISHU_AUTOSTART=0`：默认不自动连接
+- `PI_FEISHU_HOME`：自定义数据目录（与独立 CLI 共用）
+
+说明：
+
+- `pi install` 模式由当前 Pi TUI 进程托管网关：**退出 Pi 会停止机器人**；退出前会先停止其拉起的 Pi 会话并释放锁。需要长期后台常驻时，请使用下面的[一行命令安装](#一行命令安装)并运行 `pi-feishu start`。
+- 两种方式共用同一份 `~/.pi/feishu` 配置/状态和 `gateway.lock` 单实例锁：独立 CLI 已在运行时，Pi 扩展会识别并显示 `Feishu: 其他进程运行中`，不会重复连接飞书。
+- 网关拉起的 Pi RPC 子进程会带 `PI_FEISHU_CHILD=1`，扩展在其中保持休眠，避免递归启动。
+- 更新 / 移除 / 查看：
+  ```bash
+  pi list
+  pi update --extensions
+  pi remove git:github.com/ultrametis/pi-feishu
+  ```
+- 也可以不写入设置，单次体验：`pi -e git:github.com/ultrametis/pi-feishu`。
+- Pi 包通过 GitHub 克隆并执行 `npm install --omit=dev` 安装运行时依赖；扩展直接由 Pi 的 TypeScript 加载器加载，无需预先构建。当前未发布到 npm，因此使用 `git:` 或 GitHub URL 来源（`package.json` 已声明 `pi-package` 关键字与 `pi` 清单，发布到 npm 后可用 `pi install npm:pi-feishu`）。
+
 ## 一行命令安装
 
 支持 **Linux / macOS / Windows**（x64、arm64），无需手动克隆源码或全局安装。
@@ -106,7 +151,7 @@ $env:PI_FEISHU_REF='v0.0.1'; $env:PI_FEISHU_NPM_REGISTRY='https://registry.npmmi
 
 ### 1. 安装
 
-推荐直接使用上面的[一行命令安装](#一行命令安装)。也可以从本地源码安装：
+已有 Pi 时可用上面的[通过 Pi 安装](#通过-pi-安装pi-install)；不希望依赖 Pi 运行时，可用[一行命令安装](#一行命令安装)（独立 CLI，可后台常驻）。也可以从本地源码安装：
 
 ```bash
 git clone https://github.com/ultrametis/pi-feishu.git
@@ -250,7 +295,7 @@ pi-feishu start
 
 ## 架构与设计
 
-`pi-feishu` 是独立的网关进程（不侵入 Pi 代码），完全基于 Pi 的 RPC 模式协议驱动 Pi：
+`pi-feishu` 默认是独立网关进程（不侵入 Pi 代码），也可以通过 `pi install` 作为 Pi 扩展在 TUI 进程内托管；两种方式共用同一套 runtime，并完全基于 Pi 的 RPC 模式协议驱动 Pi：
 
 ```text
 src/
@@ -270,7 +315,11 @@ src/
     cards.ts                 主菜单、会话列表、目录、模型、帮助等卡片
     run-card.ts / run-presenter.ts / stream.ts  流式卡片渲染、节流更新、长回答续发
     reactions.ts             消息级忙碌表情（Typing / CrossMark）生命周期，含 add/finish 竞态处理
+    gateway-lock.ts          跨进程单实例锁（gateway.lock，含 PID 存活检测与过期锁回收）
+    extension-host.ts        PiFeishuHost：加载配置、持锁、启动/停止 runtime 的统一生命周期
     commands.ts / transport.ts                  命令解析、传输抽象（测试用内存实现）
+extensions/
+  feishu.ts                  Pi 扩展入口：/feishu 命令、自动启动、状态栏、会话生命周期
 ```
 
 关键实现点：
@@ -282,13 +331,14 @@ src/
 - **表情生命周期**：`BusyReaction` 在入站消息上立即添加 `Typing`；快速命令若在添加完成前就结束，会等添加返回后再删除，避免残留；流式任务在最终卡片送达、长回答续篇发完后才结算（done → 移除，error → 移除并加 `CrossMark`，aborted → 仅移除）；排队中的 follow-up 消息把表情挂到当前运行上，随该运行一起结算。
 - **飞书回调去重**：官方 `LarkChannel` 默认会把卡片点击缓存 12 小时并按按钮值前 128 字符去重，导致「返回再进入」「长路径按钮」等合法重复点击被吞掉；因此本实现关闭了 SDK 自带去重，改为在网关层按 `messageId` 对消息做 10 分钟去重，卡片点击只在处理中防并发。
 - **扩展交互**：Pi 的扩展若通过 RPC 请求阻塞式对话框（`confirm`/`select`/`input`/`editor`），当前没有通用 UI 可回答，会**自动取消**（相当于拒绝）并在卡片上显示提示；`notify` 通知会展示在卡片备注里。`handled` 类型的扩展命令会立即结束本次卡片，不会等待 `agent_settled`。
+- **两种托管方式与单实例锁**：独立 CLI 与 Pi 扩展都通过 `PiFeishuHost` 完成「读取配置 → 获取 `gateway.lock` → 启动 runtime」；锁包含 PID / token / 来源，进程异常退出留下的过期锁会自动回收，保证同一数据目录只有一个飞书长连接。Pi 扩展把宿主实例保存在 `globalThis` 中，切换/重载 Pi 会话不会打断网关，仅在退出 Pi 时停止；网关拉起的 Pi RPC 子进程通过 `PI_FEISHU_CHILD=1` 让扩展休眠。
 - **安全边界**：机器人以运行 `pi-feishu` 的系统用户权限工作，能读写该用户可访问的文件并执行命令。`allowedOpenIds` 只限制谁能在飞书里驱动它；生产使用建议配合 `allowedRoots`、独立的系统账号/容器或专用机器。
 
 ## 开发与测试
 
 ```bash
 npm run typecheck     # TypeScript 严格类型检查
-npm test              # 101 个单元/网关/子进程测试（真实 Pi 集成测试默认跳过）
+npm test              # 118 个单元/网关/子进程/扩展测试（真实 Pi 集成测试默认跳过）
 npm run build         # 输出 dist/
 ```
 
@@ -299,6 +349,7 @@ npm run build         # 输出 dist/
 - `PiRpcProcess` 对真实子进程的 JSONL 通信（含 U+2028、扩展对话框自动取消、abort、坏行、启动失败）
 - 网关端到端（内存传输 + 假 Pi）：菜单导航、流式卡片、多会话、目录/模型限制、长回答拆分、图片、访问控制、去重、并发队列、Typing/CrossMark 表情生命周期与竞态
 - `registerApp` 一键创建流程（成功、拒绝、过期、手动凭据、覆盖保护、Lark 域名、二维码/打印内容）
+- 网关单实例锁与扩展宿主：获取/释放、存活持有者阻塞、过期/损坏锁回收、启动失败释放锁；扩展注册命令/参数、未配置状态、`--no-feishu`、其他进程占用提示、子进程休眠
 
 ### 真实 Pi 集成测试
 
@@ -337,11 +388,14 @@ pi-feishu doctor
 | 卡片显示「无法使用模型 provider/id」 | 默认模型已失效或被删除；在「默认模型」中选择可用模型，或发 `/model auto` 清除 |
 | 提示「工作目录不存在」 | 发 `/cwd <存在的目录>`（或点击「工作目录」手动输入）；若配置了 `allowedRoots`，目录必须位于范围内 |
 | 修改目录/模型提示「正在运行」 | 先 `/stop` 或点击卡片上的「停止生成」 |
+| `pi-feishu start` 或 `/feishu start` 提示「已有 pi-feishu 实例正在运行」 | 同一数据目录只允许一个网关（CLI 与 Pi 扩展共享）。先停止已有 CLI/Pi 会话；若确认那个 PID 已不存在，可删除 `~/.pi/feishu/gateway.lock` 后重试 |
+| `pi install` 后在 Pi 里没有 `/feishu` | 用 `pi list` 确认包已在列表中、`pi --help` 应出现 `--feishu` / `--no-feishu`；运行 `/feishu logs` 或查看 `~/.pi/feishu/gateway.log` |
 | Windows 上提示找不到 `pi` | 确认 `where pi` 能找到；或在 `config.json` 中把 `piCommand` 设为 `pi.cmd` / 可执行文件的绝对路径 |
 
 ## 已知边界
 
 - 扩展的阻塞式交互对话框目前只会自动取消，不会在飞书卡片里让你选择「允许/拒绝」。
+- `pi install` 模式由 Pi TUI 进程托管，退出 Pi 后机器人即下线；需要 7×24 常驻请使用独立 CLI（`pi-feishu start`）。`pi-feishu` 目前仅支持从 GitHub git 来源 `pi install`，尚未发布到 npm。
 - 暂不支持把文件、音频、视频作为输入发送给 Pi；图片支持最多 4 张、每张 ≤ 8 MB。
 - 飞书控制台菜单是**消息内交互卡片**，不会修改输入框上方的机器人持久菜单。
 - 每个活跃会话对应一个 Pi 子进程；同时运行大量会话（超过 `maxLiveSessions` 且都在执行）时会有相应的内存占用。

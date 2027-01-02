@@ -89,7 +89,7 @@ export async function fetchBotInfo(appId: string, appSecret: string, domain: Fei
   return { name: bot.app_name, openId: bot.open_id };
 }
 
-function defaultOpenUrl(url: string): void {
+export function openInBrowser(url: string): void {
   try {
     if (process.platform === "win32") {
       spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore", windowsHide: true }).unref();
@@ -158,7 +158,7 @@ export async function runSetup(options: SetupOptions, deps: SetupDependencies): 
             deps.qr(info.url);
             print("");
           }
-          if (options.openBrowser) (deps.openUrl ?? defaultOpenUrl)(info.url);
+          if (options.openBrowser) (deps.openUrl ?? openInBrowser)(info.url);
         },
         onStatusChange: (info) => {
           if (info.status === "slow_down") print("⏳ 正在等待你在飞书页面确认…");

@@ -15,7 +15,8 @@ import {
 } from "./config.js";
 import { createLogger } from "./util/logger.js";
 import { errorMessage } from "./util/text.js";
-import { createRuntime } from "./runtime.js";
+import { PiFeishuHost } from "./feishu/extension-host.js";
+import { gatewayLockPath, isProcessAlive, readGatewayLock } from "./feishu/gateway-lock.js";
 import { SetupError, botLink, fetchBotInfo, runSetup } from "./feishu/onboarding.js";
 
 class CliError extends Error {}
@@ -237,9 +238,8 @@ async function commandStart(args: string[]): Promise<number> {
     if (code !== 0) return code;
   }
 
-  let configStore: ConfigStore;
   try {
-    configStore = ConfigStore.load(file);
+    ConfigStore.load(file);
   } catch (error) {
     console.error(`❌ ${errorMessage(error)}`);
     return 1;
@@ -247,7 +247,7 @@ async function commandStart(args: string[]): Promise<number> {
 
   const verbose = flags.verbose === true;
   const logger = createLogger({ level: verbose ? "debug" : "info" });
-  const runtime = createRuntime(configStore, { logger });
+  const host = new PiFeishuHost({ homeDir, source: "cli", logger });
   const keepAlive = setInterval(() => undefined, 60_000);
 
   let stopping = false;
@@ -256,7 +256,7 @@ async function commandStart(args: string[]): Promise<number> {
     stopping = true;
     clearInterval(keepAlive);
     console.log(`\n收到 ${reason}，正在停止 Pi 会话并断开飞书连接…`);
-    await runtime.gateway.stop();
+    await host.stop();
     console.log("已安全退出。");
   };
   const onSignal = (signal: NodeJS.Signals): void => {
@@ -268,25 +268,40 @@ async function commandStart(args: string[]): Promise<number> {
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
 
-  try {
-    await runtime.gateway.start();
-  } catch (error) {
-    console.error(`\n❌ 启动失败：${errorMessage(error)}`);
-    console.error("请检查：1) App ID / App Secret 是否正确；2) 是否已在飞书开放平台为应用启用「长连接」事件订阅；3) 网络是否可访问 open.feishu.cn。");
-    console.error("可运行 `pi-feishu doctor` 进行诊断。");
+  const result = await host.start();
+  if (!result.ok) {
+    const runtime = host.runtime;
+    if (result.reason === "blocked") {
+      console.error(`\n❌ ${result.message}`);
+      console.error(`   如果确认该实例已退出，可删除锁文件后重试：${gatewayLockPath(homeDir)}`);
+    } else {
+      console.error(`\n❌ 启动失败：${result.message}`);
+      console.error("请检查：1) App ID / App Secret 是否正确；2) 是否已在飞书开放平台为应用启用「长连接」事件订阅；3) 网络是否可访问 open.feishu.cn。");
+      console.error("可运行 `pi-feishu doctor` 进行诊断。");
+    }
     clearInterval(keepAlive);
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
-    await runtime.gateway.stop();
+    if (runtime) await host.stop();
     process.exit(1);
   }
 
-  const botName = runtime.transport.botName ?? configStore.data.botName ?? "Pi 编程助手";
+  const config = host.config;
+  const runtime = host.runtime;
+  if (!config || !runtime) {
+    console.error("❌ 启动失败：内部状态异常。");
+    clearInterval(keepAlive);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await host.stop();
+    process.exit(1);
+  }
+  const botName = runtime.transport.botName ?? config.botName ?? "Pi 编程助手";
   console.log("");
   console.log(`✅ 机器人「${botName}」已上线，正在通过长连接监听消息。`);
-  console.log(`   打开飞书对话：${botLink(configStore.data.appId, configStore.data.domain)}`);
-  console.log(`   默认工作目录：${configStore.data.defaultCwd}`);
-  console.log(`   默认模型：${configStore.data.defaultModel ? `${configStore.data.defaultModel.provider}/${configStore.data.defaultModel.id}` : "自动选择"}`);
+  console.log(`   打开飞书对话：${botLink(config.appId, config.domain)}`);
+  console.log(`   默认工作目录：${config.defaultCwd}`);
+  console.log(`   默认模型：${config.defaultModel ? `${config.defaultModel.provider}/${config.defaultModel.id}` : "自动选择"}`);
   console.log("   在飞书里发送 /menu 打开交互菜单；按 Ctrl+C 停止。");
   console.log("");
 
@@ -367,6 +382,16 @@ async function commandDoctor(args: string[]): Promise<number> {
     }
   } catch (error) {
     report(false, "状态文件", `${stateFile} 无法解析：${errorMessage(error)}`);
+  }
+
+  const lockFile = gatewayLockPath(homeDir);
+  const holder = readGatewayLock(lockFile);
+  if (holder && isProcessAlive(holder.pid)) {
+    report(true, "运行中的机器人实例", `PID ${holder.pid}${holder.source ? ` · ${holder.source}` : ""}`);
+  } else if (holder) {
+    report(true, "运行中的机器人实例", `未运行（存在过期锁文件，可删除：${lockFile}）`);
+  } else {
+    report(true, "运行中的机器人实例", "未运行");
   }
 
   report(true, "限制设置", `allowedOpenIds=${config.allowedOpenIds.length || "未限制"} · allowedRoots=${config.allowedRoots.length || "未限制"}`);

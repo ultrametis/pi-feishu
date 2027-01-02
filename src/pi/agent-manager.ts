@@ -260,6 +260,7 @@ export class AgentManager {
       command: this.configStore.data.piCommand,
       args: [...this.configStore.data.piArgs, "--mode", "rpc", "--no-session"],
       cwd,
+      env: { ...process.env, PI_FEISHU_CHILD: "1" },
       stopGraceMs: 1200,
       logger: this.logger,
     });
@@ -420,6 +421,7 @@ export class AgentManager {
       command: config.piCommand,
       args,
       cwd: record.cwd,
+      env: { ...process.env, PI_FEISHU_CHILD: "1" },
       stopGraceMs: 2000,
       logger: this.logger,
     });
