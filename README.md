@@ -39,6 +39,16 @@ curl -fsSL https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.s
 irm https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.ps1 | iex
 ```
 
+> 如果 `raw.githubusercontent.com` 访问不畅，可改用 jsDelivr 镜像（文件内容相同，分支缓存可能略有延迟）：
+>
+> ```bash
+> curl -fsSL https://cdn.jsdelivr.net/gh/ultrametis/pi-feishu@main/install.sh | sh
+> ```
+>
+> ```powershell
+> irm https://cdn.jsdelivr.net/gh/ultrametis/pi-feishu@main/install.ps1 | iex
+> ```
+
 脚本会完成这些事：
 
 - 检查 Node.js（要求 ≥ 22.19）；没有或版本过低时，自动下载独立的 Node.js 22 LTS 到用户目录，不需要 `sudo` / 管理员权限；

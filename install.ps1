@@ -1,4 +1,4 @@
-﻿# pi-feishu one-line installer for Windows
+# pi-feishu one-line installer for Windows
 #
 #   irm https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.ps1 | iex
 #
