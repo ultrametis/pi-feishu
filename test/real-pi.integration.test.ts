@@ -233,7 +233,10 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
     await world.gateway.idle();
     const toolCard = world.transport.latestCards.get(toolRunId)!;
     expect(plain(toolCard)).toContain("bash");
-    expect(plain(toolCard)).toContain("echo hello-from-real-pi-tool");
+    expect(plain(toolCard)).not.toContain("echo hello-from-real-pi-tool");
+    world.transport.emitCardAction({ op: "run_page", page: 0, details: true }, { chatId: "oc_real", messageId: toolRunId });
+    await world.gateway.idle();
+    expect(plain(world.transport.latestCards.get(toolRunId))).toContain("echo hello-from-real-pi-tool");
     expect(plain(toolCard)).toContain("hello-from-real-pi-tool");
     expect(plain(toolCard)).not.toContain("失败");
     const newRequests = mock.requests.slice(requestsBefore);

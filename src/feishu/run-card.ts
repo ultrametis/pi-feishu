@@ -1,7 +1,7 @@
 import type { RunSnapshot, RunTool } from "../pi/run-state.js";
 import { isTerminalPhase } from "../pi/run-state.js";
 import { formatDuration, formatTokens, inlineCode, shortenPath, truncateInline, truncateText } from "../util/text.js";
-import type { Card } from "./cards.js";
+import { actions, button, plain, type Card } from "./cards.js";
 
 export const RUN_CARD_ANSWER_LIMIT = 5000;
 
@@ -11,17 +11,19 @@ export interface RunCardOptions {
   modelLabel?: string;
   showThinking?: boolean;
   now?: number;
-  answerTruncated?: boolean;
+  page?: number;
+  pages?: number;
+  details?: boolean;
+  stopping?: boolean;
 }
-
-const ACTIVE_PHASES = new Set(["starting", "streaming", "tool", "retrying", "compacting"]);
 
 export function isActiveRun(snapshot: RunSnapshot): boolean {
   return !isTerminalPhase(snapshot.phase);
 }
 
-/** Split an answer into the portion shown on the final card and the remainder sent as follow-up messages. */
+/** Split long answers at a line boundary when possible. */
 export function splitAnswerForCard(answer: string, limit = RUN_CARD_ANSWER_LIMIT): { head: string; tail: string; truncated: boolean } {
+  limit = Math.max(2, limit);
   if (answer.length <= limit) return { head: answer, tail: "", truncated: false };
   let cut = limit;
   const newline = answer.lastIndexOf("\n", limit);
@@ -30,6 +32,41 @@ export function splitAnswerForCard(answer: string, limit = RUN_CARD_ANSWER_LIMIT
   const code = answer.charCodeAt(cut - 1);
   if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
   return { head: answer.slice(0, cut), tail: answer.slice(cut).replace(/^\n+/, ""), truncated: true };
+}
+
+/** Keep the last assistant turn together, even when previous progress filled a page. */
+export function answerPages(snapshot: RunSnapshot, limit = RUN_CARD_ANSWER_LIMIT): string[] {
+  limit = Math.max(2, limit);
+  const { answer, latestAnswer } = snapshot;
+  const parts = latestAnswer && answer.endsWith("\n\n" + latestAnswer)
+    ? [answer.slice(0, -latestAnswer.length - 2), latestAnswer] : [answer];
+  const pages: string[] = [];
+  for (let part of parts) {
+    while (part.length > limit) {
+      const { head, tail } = splitAnswerForCard(part, limit);
+      pages.push(head);
+      part = tail;
+    }
+    if (part) pages.push(part);
+  }
+  return pages.length ? pages : [""];
+}
+
+export type RunPageRenderer = (page: number, details: boolean) => Card | undefined;
+
+// Cache only display text. In particular, never retain base64 image blocks in the page renderer.
+export function finalRunPages(snapshot: RunSnapshot, options: RunCardOptions, limit: number) {
+  const pages = answerPages(snapshot, limit);
+  const view: RunSnapshot = {
+    ...snapshot, images: [], answer: "", latestAnswer: undefined,
+    thinking: options.showThinking ? snapshot.thinking.slice(0, 1200) : "",
+    tools: snapshot.tools.map(tool => ({ ...tool, output: tool.output?.slice(0, 800) })),
+  };
+  const render: RunPageRenderer = (page, details) => {
+    if (!Number.isInteger(page) || page < 0 || page >= pages.length) return;
+    return buildRunCard({ ...view, answer: pages[page]! }, { ...options, page, pages: pages.length, details });
+  };
+  return { card: render(pages.length - 1, false)!, render: pages.length > 1 || view.tools.length ? render : undefined };
 }
 
 function quoteExcerpt(text: string, maxChars: number, maxLines: number): string {
@@ -92,11 +129,11 @@ export function buildRunCard(snapshot: RunSnapshot, options: RunCardOptions = {}
   if (options.sessionName) contextParts.push(`**会话**：${options.sessionName}`);
   if (options.cwd) contextParts.push(`\`${shortenPath(options.cwd, 44)}\``);
   if (options.modelLabel) contextParts.push(`\`${truncateInline(options.modelLabel, 52)}\``);
-  if (contextParts.length > 0) {
+  if (active && contextParts.length > 0) {
     elements.push({ tag: "div", text: { tag: "lark_md", content: contextParts.join(" · ") } });
   }
 
-  const statusText = snapshot.statusText || snapshot.phase;
+  const statusText = options.stopping ? "正在停止任务…" : snapshot.statusText || snapshot.phase;
   if (active) {
     const prefix = snapshot.phase === "retrying" ? "⚠️" : snapshot.phase === "compacting" ? "🗜️" : "⏳";
     elements.push({ tag: "div", text: { tag: "lark_md", content: `${prefix} ${statusText}` } });
@@ -106,6 +143,9 @@ export function buildRunCard(snapshot: RunSnapshot, options: RunCardOptions = {}
   const hasAnswer = snapshot.answer.trim().length > 0;
   const hasTools = snapshot.tools.length > 0;
 
+  if (hasAnswer) {
+    elements.push({ tag: "div", text: { tag: "lark_md", content: snapshot.answer } });
+  }
   if (showThinking) {
     const thinkingText = truncateText(snapshot.thinking.trim(), 1200);
     elements.push({
@@ -114,11 +154,9 @@ export function buildRunCard(snapshot: RunSnapshot, options: RunCardOptions = {}
     });
   }
 
-  if (hasAnswer) {
-    elements.push({ tag: "div", text: { tag: "lark_md", content: snapshot.answer } });
-  } else if (active && !hasTools && !showThinking) {
+  if (!hasAnswer && active && !hasTools && !showThinking) {
     elements.push({ tag: "div", text: { tag: "lark_md", content: "_等待模型输出…_" } });
-  } else if (!active && !hasTools && !snapshot.error) {
+  } else if (!hasAnswer && !active && !hasTools && !snapshot.error) {
     const placeholder =
       snapshot.phase === "aborted"
         ? "_已停止，未产生输出。_"
@@ -129,6 +167,12 @@ export function buildRunCard(snapshot: RunSnapshot, options: RunCardOptions = {}
   }
 
   if (hasTools) {
+    const names = [...new Set(snapshot.tools.map(tool => tool.name))];
+    const failures = snapshot.tools.filter(t => t.status === "error").length;
+    const summary = `工具调用 ${snapshot.tools.length} 次 · ${truncateInline(names.join("、"), 42)}`;
+    elements.push(plain(failures ? `${summary} · ${failures} 次出错` : summary));
+  }
+  if (hasTools && options.details) {
     const shown = snapshot.tools.slice(-6);
     const lines = ["**🔧 工具调用**"];
     for (const tool of shown) lines.push(toolLine(tool));
@@ -155,7 +199,7 @@ export function buildRunCard(snapshot: RunSnapshot, options: RunCardOptions = {}
     elements.push({ tag: "div", text: { tag: "lark_md", content: `**❌ 错误**\n${truncateText(snapshot.error, 1600)}` } });
   }
 
-  if (active) {
+  if (active && !options.stopping) {
     elements.push({
       tag: "action",
       actions: [
@@ -169,6 +213,23 @@ export function buildRunCard(snapshot: RunSnapshot, options: RunCardOptions = {}
     });
   }
 
+  const page = options.page ?? 0;
+  const pages = options.pages ?? 1;
+  if (!active && (hasTools || pages > 1)) {
+    const nav = [];
+    if (page > 0) nav.push(button("上一页", "default", { op: "run_page", page: page - 1, details: false }));
+    if (page + 1 < pages) nav.push(button("下一页", "default", { op: "run_page", page: page + 1, details: false }));
+    if (hasTools) nav.push(button(options.details ? "收起详情" : "工具详情", "default", { op: "run_page", page, details: !options.details }));
+    elements.push(actions(nav));
+  }
+  if (!active && contextParts.length) {
+    const context = [
+      options.sessionName && truncateInline(options.sessionName, 32),
+      options.cwd && shortenPath(options.cwd, 36),
+      options.modelLabel && truncateInline(options.modelLabel, 44),
+    ].filter(Boolean);
+    elements.push({ tag: "note", elements: [{ tag: "plain_text", content: context.join(" · ") }] });
+  }
   const elapsed = Math.max(0, (snapshot.endedAt ?? now) - snapshot.startedAt);
   const footerParts = [`⏱ ${formatDuration(elapsed)}`];
   if (snapshot.usage && snapshot.usage.totalTokens > 0) {
@@ -176,8 +237,7 @@ export function buildRunCard(snapshot: RunSnapshot, options: RunCardOptions = {}
     if (snapshot.usage.costTotal > 0) footerParts.push(`$${snapshot.usage.costTotal.toFixed(4)}`);
   }
   footerParts.push(`会话 ${snapshot.sessionId}`);
-  if (options.answerTruncated) footerParts.push("其余内容随后发送");
-  footerParts.push(active ? "正在生成，可点击「停止生成」中止" : "发送新消息可继续对话，/menu 打开菜单");
+  if (pages > 1) footerParts.unshift(`第 ${page + 1}/${pages} 页`);
   elements.push({ tag: "note", elements: [{ tag: "plain_text", content: footerParts.join(" · ") }] });
 
   return {

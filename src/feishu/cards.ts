@@ -33,7 +33,9 @@ export type CardActionValue =
   | { op: "model_auto" }
   | ({ op: "controls"; sid?: string } & ControlRequest)
   | { op: "busy_mode"; mode: "queue" | "steer" | "interrupt" }
-  | { op: "stop"; from: "menu" | "run"; sid?: string }
+  | { op: "stop"; from: "menu"; sid: string; runId: string }
+  | { op: "stop"; from: "run"; sid: string }
+  | { op: "run_page"; page: number; details: boolean }
   | { op: "pending_cancel" };
 
 export const SESSIONS_PAGE_SIZE = 5;
@@ -124,7 +126,8 @@ export function decodeActionValue(raw: unknown): CardActionValue | null {
 
 export interface MainMenuOptions {
   config: Pick<PiFeishuConfig, "defaultModel" | "defaultCwd" | "botName">;
-  running?: boolean;
+  runId?: string;
+  stopping?: boolean;
   now?: number;
   banner?: string;
   error?: string;
@@ -151,10 +154,16 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
   const mode = getBusyMode(chat);
   const interrupt = mode === "interrupt";
   const steer = mode === "steer";
-  lines.push(`**运行中收到新消息**：${interrupt ? "停止当前任务，清空其队列并执行新消息" : steer ? "引导，在下一轮推理前补充要求" : "排队，等当前任务完成"}`);
-  const status = options.running ? "⏳ 正在运行任务" : "🟢 空闲";
+  const running = active && options.runId;
+  const status = running ? (options.stopping ? "⏳ 正在停止" : "⏳ 正在运行任务") : "🟢 空闲";
   lines.push(`**运行状态**：${status}`);
   elements.push(markdown(lines.join("\n")));
+  if (active && options.runId && !options.stopping) {
+    elements.push(actions([
+      button("停止任务", "danger", { op: "stop", from: "menu", sid: active.id, runId: options.runId }),
+      button("消息队列", "default", { op: "controls", view: "queue", sid: active.id }),
+    ]));
+  }
 
   if (pending) {
     const what = pending.kind === "cwd" ? "新的工作目录路径" : pending.kind === "mkdir" ? "新目录名称" : "新的会话名称";
@@ -170,13 +179,13 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
       button("默认模型", "default", { op: "nav", to: "models" }),
     ]),
   );
-  elements.push(
-    actions([
-      button("停止任务", "danger", { op: "stop", from: "menu" }),
-      button("使用帮助", "default", { op: "nav", to: "help" }),
-      button("刷新菜单", "default", { op: "nav", to: "main" }),
-    ]),
-  );
+  elements.push(actions([
+    button("Pi 设置", "default", { op: "controls", view: "settings" }),
+    button("思考强度", "default", { op: "controls", view: "thinking" }),
+    button("会话统计", "default", { op: "controls", view: "session" }),
+    button("扩展命令", "default", { op: "controls", view: "commands" }),
+  ]));
+  elements.push(markdown(`**运行中收到新消息**：${interrupt ? "停止当前任务，清空其队列并执行新消息" : steer ? "在下一轮推理前补充要求" : "等当前任务完成后执行"}`));
   elements.push(
     actions([
       button(interrupt || steer ? "排队等待" : "✓ 排队等待", interrupt || steer ? "default" : "primary", { op: "busy_mode", mode: "queue" }),
@@ -185,10 +194,8 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
     ]),
   );
   elements.push(actions([
-    button("Pi 设置", "default", { op: "controls", view: "settings" }),
-    button("思考强度", "default", { op: "controls", view: "thinking" }),
-    button("会话统计", "default", { op: "controls", view: "session" }),
-    button("扩展命令", "default", { op: "controls", view: "commands" }),
+    button("使用帮助", "default", { op: "nav", to: "help" }),
+    button("刷新菜单", "default", { op: "nav", to: "main" }),
   ]));
   elements.push(note("直接发送任务即可让 Pi 开始工作；群聊中请 @我。发送 /menu 可随时打开此菜单。"));
   return baseCard("Pi 编程助手", "blue", elements);

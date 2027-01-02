@@ -37,6 +37,7 @@ import {
 import { parseCommand, type ParsedCommand } from "./commands.js";
 import { MAX_IMAGE_BYTES } from "./transport.js";
 import { BusyReaction } from "./reactions.js";
+import type { RunPageRenderer } from "./run-card.js";
 import { RunCardPresenter } from "./run-presenter.js";
 import type {
   FeishuTransport,
@@ -78,6 +79,12 @@ export class PiFeishuGateway {
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly seenMessages = new Map<string, number>();
   private readonly queuedReactions = new WeakMap<RunCardPresenter, { steer: BusyReaction[]; followUp: BusyReaction[] }>();
+  // Keep RPC identities out of unrelated cards and stop tracking menus on navigation.
+  private readonly latestMenu = new WeakMap<ChatState, string>();
+  private readonly mainCards = new WeakSet<Card>();
+  private readonly menuOwners = new WeakMap<Card, RunCardPresenter>();
+  private readonly runningMenus = new Map<string, RunCardPresenter>();
+  private readonly runPages = new Map<string, { chatId: string; render: RunPageRenderer }>();
   private readonly activePresenters = new Map<string, RunCardPresenter>();
   private modelCache: { key: string; at: number; models: RpcModel[] } | null = null;
   private started = false;
@@ -237,7 +244,13 @@ export class PiFeishuGateway {
 
   private enqueue(chatId: string, task: () => Promise<void>): void {
     const previous = this.tails.get(chatId) ?? Promise.resolve();
-    const next = previous.then(task, task).catch((error) => {
+    const next = previous.then(async () => {
+      const before = this.stateStore.getChat(chatId)?.activeSessionId;
+      const owner = before && this.activePresenters.get(before);
+      await task();
+      const chat = this.stateStore.getChat(chatId);
+      if (owner && chat && before !== chat.activeSessionId) await this.refreshMenus(chat, owner);
+    }).catch((error) => {
       this.logger.error(`处理聊天 ${chatId} 的操作失败：${errorMessage(error)}`);
     });
     this.tails.set(chatId, next);
@@ -501,6 +514,10 @@ export class PiFeishuGateway {
     reaction: BusyReaction | null,
   ): Promise<boolean> {
     const presenter = new RunCardPresenter({
+      onPages: (id, render) => {
+        this.runPages.set(id, { chatId: message.chatId, render });
+        if (this.runPages.size > 50) this.runPages.delete(this.runPages.keys().next().value!);
+      },
       transport: this.transport,
       chatId: message.chatId,
       replyTo: message.messageId,
@@ -520,6 +537,7 @@ export class PiFeishuGateway {
     }
     presenter.onSettled(() => {
       if (this.activePresenters.get(record.id) === presenter) this.activePresenters.delete(record.id);
+      this.enqueue(chat.chatId, () => this.refreshMenus(chat, presenter));
     });
 
     try {
@@ -538,6 +556,10 @@ export class PiFeishuGateway {
           this.runBackground(() => presenter.finish(snapshot));
         },
       });
+      const menuId = this.latestMenu.get(chat);
+      if (menuId && this.manager.isRunning(record.id) && chat.activeSessionId === record.id) {
+        await this.safeUpdate(menuId, this.mainCard(chat));
+      }
     } catch (error) {
       this.logger.warn(`启动 Pi 任务失败：${errorMessage(error)}`);
       await presenter.fail(error);
@@ -592,7 +614,8 @@ export class PiFeishuGateway {
       }
       case "menu":
       case "status": {
-        await this.replyMain(message, chat);
+        const sent = await this.replyCard(chat.chatId, this.mainCard(chat), message.messageId);
+        this.latestMenu.set(chat, sent.messageId);
         return;
       }
       case "help": {
@@ -692,7 +715,7 @@ export class PiFeishuGateway {
           await this.replyMain(message, chat, { error: "当前没有活动会话。" });
           return;
         }
-        const stopped = this.manager.abort(active.id);
+        const stopped = this.requestStop(chat, active.id);
         await this.replyMain(message, chat, {
           banner: stopped ? `⏹ 已发送停止请求，会话 **${active.name}** 的任务将很快停止。` : "当前没有正在运行的任务。",
         });
@@ -832,13 +855,27 @@ export class PiFeishuGateway {
   private async handleCardAction(event: IncomingCardAction): Promise<void> {
     if (this.stopped) return;
     const chat = this.manager.ensureChat(event.chatId);
-    const update = (card: Card) => this.safeUpdate(event.messageId, card);
+    const update = async (card: Card) => {
+      if (this.mainCards.has(card)) this.latestMenu.set(chat, event.messageId);
+      else if (this.latestMenu.get(chat) === event.messageId) this.latestMenu.delete(chat);
+      await this.safeUpdate(event.messageId, card);
+    };
     const action = decodeActionValue(event.action?.value);
     if (!action) {
       await update(this.mainCard(chat, { error: "无法识别的操作，请重新打开菜单。" }));
       return;
     }
 
+    if (action.op === "run_page") {
+      const entry = this.runPages.get(event.messageId);
+      if (!entry || entry.chatId !== chat.chatId) {
+        await this.sendMarkdown(chat.chatId, "这张卡片的详情已过期。可在对应会话中用 /copy 获取最近一次回答。", event.messageId);
+        return;
+      }
+      const page = entry.render(action.page, action.details === true);
+      if (page) await this.safeUpdate(event.messageId, page);
+      return;
+    }
     if ((action.op === "model_set" || action.op === "model_page") && action.sid && action.sid !== chat.activeSessionId) {
       await update(this.mainCard(chat, { error: "会话已切换，请重新选择模型。" }));
       return;
@@ -1037,17 +1074,18 @@ export class PiFeishuGateway {
         if (action.from === "run") {
           const sid = typeof action.sid === "string" ? action.sid : "";
           if (sid && findSession(chat, sid) && this.activePresenters.get(sid)?.messageId === event.messageId) {
-            this.manager.abort(sid);
+            this.requestStop(chat, sid);
           }
           return;
         }
         const active = getActiveSession(chat);
-        if (!active) {
-          await update(this.mainCard(chat, { error: "当前没有活动会话。" }));
+        const owner = active && this.activePresenters.get(active.id);
+        if (!active || !owner || active.id !== action.sid || owner.messageId !== action.runId ||
+            this.runningMenus.get(event.messageId) !== owner || !this.manager.isRunning(active.id)) {
+          await update(this.mainCard(chat, { banner: "原任务已结束或会话已切换，未停止任何任务。" }));
           return;
         }
-        const stopped = this.manager.abort(active.id);
-        await update(this.mainCard(chat, { banner: stopped ? `⏹ 已发送停止请求，会话 **${active.name}** 的任务将很快停止。` : "当前没有正在运行的任务。" }));
+        if (!this.requestStop(chat, active.id)) await update(this.mainCard(chat, { error: "任务已结束，无法停止。" }));
         return;
       }
       default: {
@@ -1187,14 +1225,48 @@ export class PiFeishuGateway {
     return ids;
   }
 
+  private requestStop(chat: ChatState, sid: string): boolean {
+    const owner = this.activePresenters.get(sid);
+    if (!owner || !this.manager.isRunning(sid)) return false;
+    if (owner.isStopping) return true;
+    const accepted = this.manager.abort(sid, () => {
+      owner.setStopping(false);
+      this.enqueue(chat.chatId, () => this.refreshMenus(chat, owner, "停止请求失败，请重试。"));
+    });
+    if (accepted) {
+      owner.setStopping(true);
+      this.enqueue(chat.chatId, () => this.refreshMenus(chat, owner));
+    }
+    return accepted;
+  }
+
+  private trackMenu(messageId: string, card: Card): void {
+    const owner = this.menuOwners.get(card);
+    if (owner) this.runningMenus.set(messageId, owner);
+    else this.runningMenus.delete(messageId);
+  }
+
+  private async refreshMenus(chat: ChatState, owner: RunCardPresenter, error?: string): Promise<void> {
+    for (const [id, current] of [...this.runningMenus]) {
+      if (current !== owner) continue;
+      this.runningMenus.delete(id);
+      await this.safeUpdate(id, this.mainCard(chat, { error }));
+    }
+  }
+
   private mainCard(chat: ChatState, options: { banner?: string; error?: string } = {}): Card {
-    return buildMainMenuCard(chat, {
+    const owner = chat.activeSessionId && this.isChatRunning(chat) ? this.activePresenters.get(chat.activeSessionId) : undefined;
+    const card = buildMainMenuCard(chat, {
       config: { ...this.config, defaultCwd: this.effectiveDefaultCwd },
-      running: this.isChatRunning(chat),
+      runId: owner?.messageId ?? undefined,
+      stopping: owner?.isStopping,
       now: this.now(),
       ...(options.banner ? { banner: options.banner } : {}),
       ...(options.error ? { error: options.error } : {}),
     });
+    this.mainCards.add(card);
+    if (owner) this.menuOwners.set(card, owner);
+    return card;
   }
 
   private sessionListCard(chat: ChatState, page: number, options: { banner?: string; error?: string } = {}): Card {
@@ -1233,6 +1305,12 @@ export class PiFeishuGateway {
   // ---------------------------------------------------------------------------
 
   private async replyCard(chatId: string, card: Card, replyTo?: string): Promise<SendResult> {
+    const sent = await this.sendCard(chatId, card, replyTo);
+    this.trackMenu(sent.messageId, card);
+    return sent;
+  }
+
+  private async sendCard(chatId: string, card: Card, replyTo?: string): Promise<SendResult> {
     if (replyTo) {
       try {
         return await this.transport.sendCard(chatId, card, replyTo);
@@ -1258,6 +1336,7 @@ export class PiFeishuGateway {
   private async safeUpdate(messageId: string, card: Card): Promise<void> {
     try {
       await this.transport.updateCard(messageId, card);
+      this.trackMenu(messageId, card);
     } catch (error) {
       this.logger.warn(`更新卡片失败（${messageId}）：${errorMessage(error)}`);
     }

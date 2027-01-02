@@ -3,7 +3,7 @@ import { initialSnapshot } from "../pi/run-state.js";
 import { errorMessage } from "../util/text.js";
 import type { Logger } from "../util/logger.js";
 import type { Card } from "./cards.js";
-import { RUN_CARD_ANSWER_LIMIT, buildRunCard, splitAnswerForCard } from "./run-card.js";
+import { RUN_CARD_ANSWER_LIMIT, buildRunCard, finalRunPages, type RunPageRenderer } from "./run-card.js";
 import { StreamingCard } from "./stream.js";
 import type { FeishuTransport } from "./transport.js";
 
@@ -23,18 +23,26 @@ export interface RunCardPresenterOptions {
   getContext: () => RunCardContext;
   now?: () => number;
   answerLimit?: number;
+  onPages?: (messageId: string, render: RunPageRenderer) => void;
 }
 
-/**
- * Renders a single Pi run as one evolving Feishu card, then delivers any
- * overflow answer text as follow-up messages once the run settles.
- */
+/** Render live progress and the final result on the same message. */
 export class RunCardPresenter {
   private readonly stream: StreamingCard;
   private readonly now: () => number;
   private readonly answerLimit: number;
   private latest: RunSnapshot | null = null;
   private finished = false;
+  private stopping = false;
+
+  get isStopping(): boolean {
+    return this.stopping;
+  }
+
+  setStopping(value: boolean): void {
+    this.stopping = value;
+    if (this.latest) this.update(this.latest);
+  }
   private settledSnapshot: RunSnapshot | null = null;
   private readonly settledHooks: Array<(snapshot: RunSnapshot) => void | Promise<void>> = [];
 
@@ -59,17 +67,17 @@ export class RunCardPresenter {
   async start(sessionId: string): Promise<void> {
     const initial = initialSnapshot(sessionId, this.now());
     this.latest = initial;
-    await this.stream.start(this.render(initial, false));
+    await this.stream.start(this.render(initial));
   }
 
   update(snapshot: RunSnapshot): void {
     if (this.finished) return;
     this.latest = snapshot;
-    this.stream.update(this.render(snapshot, false));
+    this.stream.update(this.render(snapshot));
   }
 
   /**
-   * Register cleanup that runs only after the final card (and any overflow messages)
+   * Register cleanup that runs only after the final card and output images
    * has been delivered. If the run is already finished, the hook fires immediately.
    * Follow-up messages use this to keep their Typing reaction until the run settles.
    */
@@ -93,21 +101,11 @@ export class RunCardPresenter {
     if (this.finished) return;
     this.finished = true;
     this.latest = snapshot;
-    const split = splitAnswerForCard(snapshot.answer ?? "", this.answerLimit);
-    await this.stream.finish(this.render(snapshot, true));
-    if (split.truncated && split.tail) {
-      try {
-        await this.options.transport.sendMarkdown(this.options.chatId, split.tail);
-      } catch (firstError) {
-        this.options.logger.warn(`发送长回复续篇失败，准备重试：${errorMessage(firstError)}`);
-        try {
-          await new Promise((resolve) => setTimeout(resolve, 400));
-          await this.options.transport.sendMarkdown(this.options.chatId, split.tail);
-        } catch (secondError) {
-          this.options.logger.error(`发送长回复续篇失败：${errorMessage(secondError)}。仍有 ${split.tail.length} 字未送达。`);
-        }
-      }
-    }
+    const final = finalRunPages(snapshot, {
+      ...this.options.getContext(), showThinking: this.options.showThinking, now: this.now(),
+    }, this.answerLimit);
+    if (this.messageId && final.render) this.options.onPages?.(this.messageId, final.render);
+    await this.stream.finish(final.card);
     await this.sendImages(snapshot);
     this.settledSnapshot = snapshot;
     const hooks = this.settledHooks.splice(0);
@@ -152,20 +150,15 @@ export class RunCardPresenter {
     await this.finish(snapshot);
   }
 
-  private render(snapshot: RunSnapshot, final: boolean): Card {
-    const split = splitAnswerForCard(snapshot.answer ?? "", this.answerLimit);
-    let view = snapshot;
-    if (split.truncated) {
-      const notice = final
-        ? "…（内容较长，剩余内容已在下方消息中继续发送）"
-        : `…（还有 ${split.tail.length} 字，完成后继续发送）`;
-      view = { ...snapshot, answer: `${split.head}\n\n> ${notice}` };
-    }
-    return buildRunCard(view, {
+  private render(snapshot: RunSnapshot): Card {
+    const latest = snapshot.latestAnswer || snapshot.answer;
+    const limit = Math.min(1000, this.answerLimit);
+    const answer = latest.length > limit ? "…" + latest.slice(-limit).replace(/^[\uDC00-\uDFFF]/, "") : latest;
+    return buildRunCard({ ...snapshot, answer }, {
       ...this.options.getContext(),
       showThinking: this.options.showThinking,
       now: this.now(),
-      answerTruncated: split.truncated,
+      stopping: this.stopping,
     });
   }
 

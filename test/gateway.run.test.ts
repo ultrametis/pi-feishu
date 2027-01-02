@@ -139,11 +139,11 @@ describe("PiFeishuGateway — streaming runs", () => {
     expect(plain(card)).toContain("正在生成");
 
     proc.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "echo hi" } });
-    card = await waitForCardText(world, runId, "echo hi");
+    card = await waitForCardText(world, runId, "bash");
     expect(plain(card)).toContain("bash");
-    expect(plain(card)).toContain("运行中");
+    expect(plain(card)).toContain("正在运行 bash");
     proc.emit({ type: "tool_execution_update", toolCallId: "t1", partialResult: { content: [{ type: "text", text: "hi from tool" }] } });
-    card = await waitForCardText(world, runId, "hi from tool");
+    expect(plain(card)).not.toContain("hi from tool");
     proc.emit({
       type: "tool_execution_end",
       toolCallId: "t1",
@@ -157,7 +157,7 @@ describe("PiFeishuGateway — streaming runs", () => {
     card = world.transport.latestCards.get(runId)!;
     expect(cardTitle(card)).toBe("Pi · 正在处理");
     expect(plain(card)).toContain("第二段");
-    expect(plain(card)).toContain("second line");
+    expect(plain(card)).not.toContain("second line");
 
     proc.emit({
       type: "message_end",
@@ -173,11 +173,17 @@ describe("PiFeishuGateway — streaming runs", () => {
     card = world.transport.latestCards.get(runId)!;
     expect(plain(card)).toContain("第一段，第二段。");
     expect(plain(card)).toContain("bash");
+    expect(plain(card)).not.toContain("echo hi");
+    expect(plain(card)).not.toContain("second line");
+    await click(world, findButton(card, b => b.op === "run_page" && b.details)!, { messageId: runId });
+    card = world.transport.latestCards.get(runId)!;
     expect(plain(card)).toContain("echo hi");
     expect(plain(card)).toContain("second line");
     expect(plain(card)).toContain("150 tokens");
     expect(plain(card)).toContain("$0.0010");
-    expect(buttons(card)).toHaveLength(0);
+    expect(buttons(card).some(b => b.op === "stop")).toBe(false);
+    await click(world, findButton(card, b => b.op === "run_page" && !b.details)!, { messageId: runId });
+    expect(plain(world.transport.latestCards.get(runId))).not.toContain("second line");
     expect(session.messageCount).toBe(1);
     expect(world.manager.isRunning(session.id)).toBe(false);
     expect(world.fake.instances[0]!.alive).toBe(true);
@@ -350,7 +356,7 @@ describe("PiFeishuGateway — streaming runs", () => {
     expect(world.fake.instances).toHaveLength(0);
   });
 
-  it("splits long final answers into a card plus follow-up markdown messages", async () => {
+  it("pages long replies in the original card without sending markdown bubbles", async () => {
     const longAnswer = `开头标记${"甲".repeat(5200)}尾部标记`;
     const world = await makeWorld({
       behavior: {
@@ -362,14 +368,49 @@ describe("PiFeishuGateway — streaming runs", () => {
     await waitForTitle(world, runId, "Pi · 已完成");
     await world.gateway.idle();
     const card = world.transport.latestCards.get(runId)!;
-    expect(plain(card)).toContain("开头标记");
-    expect(plain(card)).not.toContain("尾部标记");
-    expect(plain(card)).toContain("内容较长");
-    expect(plain(card)).toContain("其余内容随后发送");
-    const tail = world.transport.markdowns.find((message) => message.chatId === "oc_chat_1" && message.markdown.includes("尾部标记"));
-    expect(tail).toBeDefined();
-    expect(tail!.markdown).not.toContain("开头标记");
-    expect(tail!.markdown.startsWith("甲")).toBe(true);
+    expect(plain(card)).toContain("尾部标记");
+    expect(plain(card)).toContain("第 2/2 页");
+    await click(world, findButton(card, b => b.page === 0)!, { messageId: runId });
+    expect(plain(lastCard(world))).toContain("开头标记");
+    await click(world, findButton(lastCard(world), b => b.page === 1)!, { messageId: runId });
+    expect(plain(lastCard(world))).toContain("尾部标记");
+    expect(world.transport.markdowns).toHaveLength(0);
+    expect(world.transport.cards).toHaveLength(1);
+  });
+
+  it("keeps the final login result above tool output even after long progress", async () => {
+    const world = await makeWorld();
+    await send(world, "登录");
+    const id = latestSentCardId(world);
+    const proc = world.fake.instances[0]!;
+    proc.emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "检查中".repeat(2000) }] } });
+    proc.emit({ type: "tool_execution_start", toolCallId: "login", toolName: "bash", args: { command: "long command" } });
+    proc.emit({ type: "tool_execution_end", toolCallId: "login", toolName: "bash", result: { content: [{ type: "text", text: "cookies: private" }] } });
+    const result = "✅ 小红书登录成功，凭证已保存。";
+    emitTextRun(proc, result);
+    await world.gateway.idle();
+    const card = lastCard(world);
+    expect(plain(card).indexOf(result)).toBeGreaterThanOrEqual(0);
+    expect(plain(card).indexOf(result)).toBeLessThan(plain(card).indexOf("工具调用"));
+    expect(plain(card)).not.toContain("cookies:");
+    expect(plain(card)).not.toContain("检查中");
+    expect(world.transport.markdowns).toHaveLength(0);
+    expect(world.transport.cards).toHaveLength(1);
+    await click(world, findButton(card, b => b.page === 1)!, { messageId: id });
+    expect(plain(lastCard(world))).toContain("检查中");
+  });
+
+  it("renders public custom message text inline and ignores hidden custom text", async () => {
+    const world = await makeWorld();
+    await send(world, "status");
+    const proc = world.fake.instances[0]!;
+    proc.emit({ type: "message_end", message: { role: "custom", display: false, content: "internal" } });
+    proc.emit({ type: "message_end", message: { role: "custom", display: true, content: "✅ 登录成功" } });
+    proc.emit({ type: "agent_settled", aborted: false });
+    await world.gateway.idle();
+    expect(plain(lastCard(world))).toContain("✅ 登录成功");
+    expect(plain(lastCard(world))).not.toContain("internal");
+    expect(world.transport.markdowns).toHaveLength(0);
   });
 
   it("shows extension notifications and auto-cancelled dialogs as notes on the run card", async () => {

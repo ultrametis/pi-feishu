@@ -17,6 +17,86 @@ async function makeWorld(...args: Parameters<typeof createTestWorld>): Promise<T
 }
 
 describe("PiFeishuGateway — menus and navigation", () => {
+  it("refreshes the latest open menu on task start and finish, leaving subpages alone", async () => {
+    const world = await makeWorld();
+    await send(world, "/menu");
+    const messageId = world.transport.cards.at(-1)!.messageId;
+    const menu = () => world.transport.latestCards.get(messageId)!;
+    await send(world, "first");
+    expect(findButton(menu(), b => b.op === "stop")?.runId).toBe(world.transport.cards.at(-1)!.messageId);
+    const proc = world.fake.instances[0]!;
+    emitTextRun(proc, "done");
+    await world.gateway.idle();
+    expect(findButton(menu(), b => b.op === "stop")).toBeUndefined();
+    await click(world, { op: "nav", to: "help" }, { messageId });
+    await send(world, "second");
+    expect(cardTitle(menu())).toBe("使用帮助");
+    emitTextRun(proc, "done");
+    await world.gateway.idle();
+  });
+
+  it("shows stop only for an active run and removes it while stopping and after settlement", async () => {
+    const world = await makeWorld();
+    await send(world, "/new test");
+    expect(buttons(lastCard(world)).some(b => b.op === "stop")).toBe(false);
+    await send(world, "run");
+    const runId = world.transport.cards.at(-1)!.messageId;
+    await send(world, "/menu");
+    const messageId = world.transport.cards.at(-1)!.messageId;
+    const stop = findButton(lastCard(world), b => b.op === "stop")!;
+    expect(stop).toMatchObject({ from: "menu", runId, sid: world.manager.getActiveSession("oc_chat_1")!.id });
+    await click(world, stop, { messageId });
+    expect(plain(lastCard(world))).toContain("正在停止");
+    expect(findButton(lastCard(world), b => b.op === "stop")).toBeUndefined();
+    await waitForCardText(world, runId, "正在停止");
+    expect(buttons(world.transport.latestCards.get(runId))).toHaveLength(0);
+    await click(world, stop, { messageId });
+    const proc = world.fake.instances[0]!;
+    expect(proc.requests.filter(r => r.type === "abort")).toHaveLength(1);
+    proc.emit({ type: "agent_settled", aborted: true });
+    await world.gateway.idle();
+    expect(plain(lastCard(world))).toContain("空闲");
+    expect(findButton(lastCard(world), b => b.op === "stop")).toBeUndefined();
+  });
+
+  it("does not stop a different session or replacement run, or overwrite a submenu", async () => {
+    const world = await makeWorld();
+    await send(world, "first");
+    const first = world.manager.getActiveSession("oc_chat_1")!;
+    await send(world, "/menu");
+    const messageId = world.transport.cards.at(-1)!.messageId;
+    const stop = findButton(lastCard(world), b => b.op === "stop")!;
+    await send(world, "/new other");
+    expect(plain(world.transport.latestCards.get(messageId))).toContain("空闲");
+    await send(world, "other task");
+    await click(world, stop, { messageId });
+    expect(world.fake.instances[1]!.requests.at(-1)?.type).toBe("prompt");
+    await send(world, "/switch " + first.id);
+    await send(world, "/menu");
+    const navId = world.transport.cards.at(-1)!.messageId;
+    await click(world, { op: "nav", to: "help" }, { messageId: navId });
+    emitTextRun(world.fake.instances[0]!, "done");
+    await world.gateway.idle();
+    expect(cardTitle(world.transport.latestCards.get(navId)!)).toBe("使用帮助");
+    expect(plain(world.transport.latestCards.get(messageId))).toContain("空闲");
+    await send(world, "next");
+    await click(world, stop, { messageId });
+    expect(world.fake.instances[0]!.requests.at(-1)?.type).toBe("prompt");
+    expect(plain(world.transport.latestCards.get(messageId))).toContain("未停止任何任务");
+    await world.gateway.stop();
+  });
+
+  it("restores the stop button when Pi rejects an abort", async () => {
+    const world = await makeWorld({ behavior: { onAbort: () => { throw new Error("rejected"); } } });
+    await send(world, "first");
+    await send(world, "/menu");
+    await click(world, findButton(lastCard(world), b => b.op === "stop")!, { messageId: world.transport.cards.at(-1)!.messageId });
+    expect(plain(lastCard(world))).toContain("停止请求失败");
+    expect(findButton(lastCard(world), b => b.op === "stop")).toBeDefined();
+    emitTextRun(world.fake.instances[0]!, "done");
+    await world.gateway.idle();
+  });
+
   it("connects, serves the main menu, and navigates all interactive card views through callbacks", async () => {
     const world = await makeWorld();
     expect(world.transport.connected).toBe(true);
@@ -27,7 +107,7 @@ describe("PiFeishuGateway — menus and navigation", () => {
     expect(menuRecord.replyTo).toBeDefined();
     expect(cardText(menuRecord.card)).toContain("尚未选择会话");
     const menuOps = buttons(menuRecord.card).map((value) => value.op);
-    expect(menuOps).toEqual(["session_new", "nav", "nav", "nav", "stop", "nav", "nav", "busy_mode", "busy_mode", "busy_mode", "controls", "controls", "controls", "controls"]);
+    expect(menuOps).toEqual(["session_new", "nav", "nav", "nav", "controls", "controls", "controls", "controls", "busy_mode", "busy_mode", "busy_mode", "nav", "nav"]);
     const menuId = menuRecord.messageId;
 
     await click(world, { op: "nav", to: "sessions" }, { messageId: menuId });

@@ -41,6 +41,7 @@ export interface RunSnapshot {
   phase: RunPhase;
   statusText: string;
   answer: string;
+  latestAnswer?: string;
   thinking: string;
   tools: RunTool[];
   notes: string[];
@@ -385,7 +386,9 @@ export class RunTracker {
     const currentThinkings = this.current
       ? [...this.current.thinkings.entries()].sort(([a], [b]) => a - b).map(([, text]) => text)
       : [];
-    this.snapshot.answer = [...this.completedTexts, ...currentTexts].filter((text) => text.trim().length > 0).join("\n\n");
+    const current = currentTexts.filter(text => text.trim()).join("\n\n");
+    this.snapshot.latestAnswer = current || this.completedTexts.at(-1);
+    this.snapshot.answer = [...this.completedTexts, current].filter(Boolean).join("\n\n");
     this.snapshot.thinking = [...this.completedThinkings, ...currentThinkings].filter((text) => text.trim().length > 0).join("\n\n");
     this.touch();
   }
@@ -528,6 +531,16 @@ export class RunTracker {
     const content = Array.isArray(message.content) ? message.content : [];
     // Forward images from tool results / custom / assistant messages, but never echo the user's own prompt images.
     if (message.role !== "user") this.captureImages(content);
+    if (message.role === "custom" && message.display === true) {
+      const text = typeof message.content === "string" ? message.content : content
+        .filter(block => block?.type === "text" && typeof block.text === "string")
+        .map(block => block.text).join("\n");
+      if (text.trim() && text !== this.completedTexts.at(-1)) {
+        this.completedTexts.push(text);
+        this.rebuild();
+        return true;
+      }
+    }
     if (message.role !== "assistant") return false;
     const textParts: string[] = [];
     const thinkingParts: string[] = [];

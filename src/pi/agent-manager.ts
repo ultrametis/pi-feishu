@@ -440,11 +440,13 @@ export class AgentManager {
   }
 
   /** Request an abort of the active run. Returns false when nothing is running. */
-  abort(sessionId: string): boolean {
+  abort(sessionId: string, onFailure?: () => void): boolean {
     const live = this.live.get(sessionId);
     if (!live?.run || !live.proc.isAlive()) return false;
+    const run = live.run;
     // Pi answers `abort` once the session is idle; agent_settled carries the actual completion.
     void live.proc.request({ type: "abort" }, 120_000).catch((error) => {
+      if (live.run === run) onFailure?.();
       this.logger.warn(`中止 Pi 任务失败（${sessionId}）：${error instanceof Error ? error.message : String(error)}`);
     });
     return true;
