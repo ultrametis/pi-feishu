@@ -23,9 +23,62 @@
 - **图片输入**：支持直接发送图片（或图文消息），下载后作为 Pi 的图片输入传给模型。
 - **访问控制**：`allowedOpenIds` 限制使用者，`allowedRoots` 限制可切换的目录范围；默认单聊开放、群聊必须 `@机器人`。
 
+## 一行命令安装
+
+支持 **Linux / macOS / Windows**（x64、arm64），无需手动克隆源码或全局安装。
+
+**Linux / macOS：**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.sh | sh
+```
+
+**Windows（PowerShell）：**
+
+```powershell
+irm https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.ps1 | iex
+```
+
+脚本会完成这些事：
+
+- 检查 Node.js（要求 ≥ 22.19）；没有或版本过低时，自动下载独立的 Node.js 22 LTS 到用户目录，不需要 `sudo` / 管理员权限；
+- 从 GitHub 下载源码、安装依赖、编译并安装 `pi-feishu`：
+  - Linux / macOS：`~/.local/bin/pi-feishu`
+  - Windows：`%LOCALAPPDATA%\Programs\pi-feishu\pi-feishu.cmd`
+- 自动把安装目录写入 PATH（Linux/macOS 写入 shell rc，Windows 写入用户 PATH）；重新打开终端（或 `source` 对应 rc）后即可直接运行 `pi-feishu`；
+- 安装结束后打印下一步命令：`pi-feishu setup`、`pi-feishu start`。
+
+固定版本或使用国内镜像（可选）：
+
+```bash
+# Linux / macOS：固定标签 + npm / Node 镜像
+curl -fsSL https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.sh | PI_FEISHU_REF=v0.0.1 PI_FEISHU_NPM_REGISTRY=https://registry.npmmirror.com PI_FEISHU_NODE_MIRROR=https://npmmirror.com/mirrors/node sh
+# 或者传参数
+curl -fsSL https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.sh | sh -s -- --ref v0.0.1 --prefix "$HOME/.local" --registry https://registry.npmmirror.com
+```
+
+```powershell
+# Windows：固定标签 + npm / Node 镜像
+$env:PI_FEISHU_REF='v0.0.1'; $env:PI_FEISHU_NPM_REGISTRY='https://registry.npmmirror.com'; $env:PI_FEISHU_NODE_MIRROR='https://npmmirror.com/mirrors/node'; irm https://raw.githubusercontent.com/ultrametis/pi-feishu/main/install.ps1 | iex
+```
+
+可配置项：
+
+| 环境变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `PI_FEISHU_REF` | 要安装的 git 分支或标签 | `main` |
+| `PI_FEISHU_PREFIX` | 安装目录（命令位于其下） | Linux/macOS `~/.local`；Windows `%LOCALAPPDATA%\Programs\pi-feishu` |
+| `PI_FEISHU_NODE_DIR` | 缺少 Node 时独立 Node 的安装目录 | Linux/macOS `~/.local/share/pi-feishu/node`；Windows `%LOCALAPPDATA%\pi-feishu\node` |
+| `PI_FEISHU_NODE_MIRROR` | Node.js 下载镜像 | `https://nodejs.org/dist` |
+| `PI_FEISHU_NPM_REGISTRY` | npm registry | npm 自身配置 |
+| `PI_FEISHU_TARBALL` | 本地路径或 URL 的源码 `.tar.gz`（替代 GitHub 下载） | 空 |
+| `PI_FEISHU_NO_MODIFY_PATH` | 设为 `1` 时不修改 shell rc / 用户 PATH | `0` |
+
+脚本内容就是仓库根目录的 [`install.sh`](install.sh) / [`install.ps1`](install.ps1)，可先打开审阅再执行。
+
 ## 前置条件
 
-- **Node.js ≥ 22.19**（与 Pi 的要求一致）
+- **Node.js ≥ 22.19**（与 Pi 的要求一致；使用上面的安装脚本时，缺少 Node 会自动安装）
 - **Pi CLI** 已安装并完成至少一个 provider 的登录/配置：
   ```bash
   # 安装 Pi（任选其一）
@@ -41,16 +94,19 @@
 
 ## 快速开始
 
-### 1. 构建 / 安装
+### 1. 安装
+
+推荐直接使用上面的[一行命令安装](#一行命令安装)。也可以从本地源码安装：
 
 ```bash
-cd pi-plugin
+git clone https://github.com/ultrametis/pi-feishu.git
+cd pi-feishu
 npm install
 npm run build
-npm link          # 可选：把 pi-feishu 命令链接到全局；也可以直接 node dist/cli.js ...
+npm link          # 或 npm install -g .
 ```
 
-> 不想全局安装时，把下文的 `pi-feishu` 换成 `node dist/cli.js` 即可。
+> 不想全局安装时，把下文的 `pi-feishu` 换成 `node dist/cli.js` 即可；也可以直接安装打包好的本地包：`npm install -g ./pi-feishu-0.0.1.tgz`。
 
 ### 2. 一条链接创建机器人
 
