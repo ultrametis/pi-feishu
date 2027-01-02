@@ -8,6 +8,7 @@ import type {
   IncomingBotAdded,
   IncomingCardAction,
   IncomingMessage,
+  OutboundImage,
   SendResult,
 } from "./transport.js";
 
@@ -164,6 +165,12 @@ export class LarkTransport implements FeishuTransport {
   async sendMarkdown(chatId: string, markdown: string, replyTo?: string): Promise<SendResult> {
     const result = await this.channel.send(chatId, { markdown }, replyTo ? { replyTo } : undefined);
     if (!result?.messageId) throw new Error("飞书发送消息未返回 message_id");
+    return { messageId: result.messageId };
+  }
+
+  async sendImage(chatId: string, image: OutboundImage, replyTo?: string): Promise<SendResult> {
+    const result = await this.channel.send(chatId, { image: { source: image.data } }, replyTo ? { replyTo } : undefined);
+    if (!result?.messageId) throw new Error("飞书发送图片未返回 message_id");
     return { messageId: result.messageId };
   }
 

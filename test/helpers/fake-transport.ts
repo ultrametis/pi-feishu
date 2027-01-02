@@ -4,6 +4,7 @@ import type {
   IncomingBotAdded,
   IncomingCardAction,
   IncomingMessage,
+  OutboundImage,
   SendResult,
 } from "../../src/feishu/transport.js";
 
@@ -22,6 +23,13 @@ export interface RecordedUpdate {
 export interface RecordedMarkdown {
   chatId: string;
   markdown: string;
+  replyTo?: string;
+}
+
+export interface RecordedImage {
+  chatId: string;
+  data: Buffer;
+  mimeType?: string;
   replyTo?: string;
 }
 
@@ -47,11 +55,13 @@ export class FakeTransport implements FeishuTransport {
   markdowns: RecordedMarkdown[] = [];
   latestCards = new Map<string, Card>();
   images = new Map<string, Buffer>();
+  outboundImages: RecordedImage[] = [];
   reactions = new Map<string, { reactionId: string; messageId: string; emojiType: string }>();
   reactionEvents: RecordedReactionEvent[] = [];
   timeline: Array<Record<string, unknown>> = [];
   failCardSends: number;
   failAddReactions = 0;
+  failImageSends = 0;
   /** Optional gate to simulate a slow addReaction API call. */
   reactionGate?: Promise<void>;
   onSendCard?: (card: Card) => void;
@@ -99,6 +109,22 @@ export class FakeTransport implements FeishuTransport {
     const messageId = `om_md_${++this.seq}`;
     this.markdowns.push({ chatId, markdown, ...(replyTo ? { replyTo } : {}) });
     this.timeline.push({ kind: "send_markdown", messageId, chatId, replyTo });
+    return { messageId };
+  }
+
+  async sendImage(chatId: string, image: OutboundImage, replyTo?: string): Promise<SendResult> {
+    if (this.failImageSends > 0) {
+      this.failImageSends -= 1;
+      throw new Error("模拟发送图片失败");
+    }
+    const messageId = `om_img_${++this.seq}`;
+    this.outboundImages.push({
+      chatId,
+      data: image.data,
+      ...(image.mimeType ? { mimeType: image.mimeType } : {}),
+      ...(replyTo ? { replyTo } : {}),
+    });
+    this.timeline.push({ kind: "send_image", messageId, chatId, replyTo, bytes: image.data.length });
     return { messageId };
   }
 

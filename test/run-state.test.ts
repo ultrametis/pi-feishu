@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { RunTracker, extractContentText, finalizeSnapshot, summarizeArgs } from "../src/pi/run-state.js";
+import { RunTracker, extractContentText, extractImageBlocks, finalizeSnapshot, summarizeArgs } from "../src/pi/run-state.js";
 
 const usage = { input: 100, output: 20, cacheRead: 5, cacheWrite: 0, totalTokens: 125, cost: { total: 0.002 } };
 
@@ -162,6 +162,44 @@ describe("run-state helpers", () => {
     expect(extractContentText({ content: [{ type: "text", text: "nested" }] })).toBe("nested");
     expect(extractContentText({ text: "direct" })).toBe("direct");
     expect(extractContentText(null)).toBe("");
+  });
+
+  it("extracts image blocks from payloads and captures images emitted by Pi during a run", () => {
+    const png = Buffer.from("fake-png-bytes").toString("base64");
+    const jpeg = Buffer.from("fake-jpeg-bytes").toString("base64");
+    expect(extractImageBlocks({ content: [{ type: "text", text: "ok" }, { type: "image", data: png, mimeType: "image/png" }] })).toEqual([
+      { data: png, mimeType: "image/png" },
+    ]);
+    expect(extractImageBlocks({ content: [{ type: "image", data: png }] })).toEqual([{ data: png, mimeType: "image/png" }]);
+    expect(extractImageBlocks("text")).toEqual([]);
+    expect(extractImageBlocks(null)).toEqual([]);
+
+    const tracker = new RunTracker("s-1", () => 1);
+    // The user's own prompt images echoed by Pi must not be sent back to Feishu.
+    tracker.apply({ type: "message_end", message: { role: "user", content: [{ type: "image", data: png, mimeType: "image/png" }] } });
+    expect(tracker.snapshot.images).toEqual([]);
+
+    // A tool result image is captured once even when the toolResult message repeats it.
+    tracker.apply({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "shot.png" } });
+    tracker.apply({
+      type: "tool_execution_end",
+      toolCallId: "t1",
+      toolName: "read",
+      result: { content: [{ type: "text", text: "Read image" }, { type: "image", data: png, mimeType: "image/png" }] },
+      isError: false,
+    });
+    tracker.apply({
+      type: "message_end",
+      message: { role: "toolResult", toolCallId: "t1", toolName: "read", content: [{ type: "image", data: png, mimeType: "image/png" }], isError: false },
+    });
+    tracker.apply({
+      type: "message_end",
+      message: { role: "custom", content: [{ type: "text", text: "生成结果" }, { type: "image", data: jpeg, mimeType: "image/jpeg" }] },
+    });
+    expect(tracker.snapshot.images).toHaveLength(2);
+    expect(tracker.snapshot.images[0]).toMatchObject({ mimeType: "image/png", data: png });
+    expect(tracker.snapshot.images[1]).toMatchObject({ mimeType: "image/jpeg", data: jpeg });
+    expect(tracker.snapshot.images[0]!.key).not.toBe(tracker.snapshot.images[1]!.key);
   });
 
   it("summarises tool args by priority keys", () => {

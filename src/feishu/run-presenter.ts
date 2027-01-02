@@ -108,9 +108,36 @@ export class RunCardPresenter {
         }
       }
     }
+    await this.sendImages(snapshot);
     this.settledSnapshot = snapshot;
     const hooks = this.settledHooks.splice(0);
     for (const hook of hooks) await this.invokeHook(hook, snapshot);
+  }
+
+  /** Deliver image blocks emitted by Pi (tool results / custom messages) as Feishu image messages. */
+  private async sendImages(snapshot: RunSnapshot): Promise<void> {
+    const images = snapshot.images ?? [];
+    const sendImage = this.options.transport.sendImage;
+    if (images.length === 0 || !sendImage) return;
+    let failed = 0;
+    for (let index = 0; index < images.length; index += 1) {
+      const image = images[index]!;
+      try {
+        const data = Buffer.from(image.data, "base64");
+        if (data.length === 0) continue;
+        await sendImage.call(this.options.transport, this.options.chatId, { data, mimeType: image.mimeType }, index === 0 ? this.options.replyTo : undefined);
+      } catch (error) {
+        failed += 1;
+        this.options.logger.warn(`发送图片到飞书失败：${errorMessage(error)}`);
+      }
+    }
+    if (failed > 0) {
+      try {
+        await this.options.transport.sendMarkdown(this.options.chatId, `⚠️ 有 ${failed} 张图片未能发送到飞书，请查看网关日志。`);
+      } catch (error) {
+        this.options.logger.warn(`发送图片失败提示失败：${errorMessage(error)}`);
+      }
+    }
   }
 
   async fail(error: unknown): Promise<void> {

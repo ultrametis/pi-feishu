@@ -39,6 +39,11 @@ export interface SendResult {
   messageId: string;
 }
 
+export interface OutboundImage {
+  data: Buffer;
+  mimeType?: string;
+}
+
 /** Transport abstraction over Feishu so the gateway can be tested without network access. */
 export interface FeishuTransport {
   readonly botName?: string;
@@ -47,6 +52,8 @@ export interface FeishuTransport {
   sendCard(chatId: string, card: Card, replyTo?: string): Promise<SendResult>;
   updateCard(messageId: string, card: Card): Promise<void>;
   sendMarkdown(chatId: string, markdown: string, replyTo?: string): Promise<SendResult>;
+  /** Upload and send an image (Pi tool results / custom messages may carry image blocks). */
+  sendImage?(chatId: string, image: OutboundImage, replyTo?: string): Promise<SendResult>;
   downloadImage?(fileKey: string): Promise<{ data: Buffer; mimeType: string }>;
   /** Add an emoji reaction to a message (e.g. Typing while working); returns Feishu's reaction_id. */
   addReaction?(messageId: string, emojiType: string): Promise<string>;

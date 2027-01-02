@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { truncateInline, truncateText } from "../util/text.js";
 
 export type RunPhase = "starting" | "streaming" | "tool" | "retrying" | "compacting" | "done" | "error" | "aborted";
@@ -23,6 +24,15 @@ export interface RunUsage {
   costTotal: number;
 }
 
+/** An image emitted by Pi during a run (tool result / custom / assistant image content block). */
+export interface RunImage {
+  /** SHA-1 of the decoded bytes, used to avoid sending the same image twice in one run. */
+  key: string;
+  mimeType: string;
+  /** Base64-encoded image data. */
+  data: string;
+}
+
 export interface RunSnapshot {
   sessionId: string;
   startedAt: number;
@@ -34,6 +44,7 @@ export interface RunSnapshot {
   thinking: string;
   tools: RunTool[];
   notes: string[];
+  images: RunImage[];
   error?: string;
   aborted: boolean;
   usage?: RunUsage;
@@ -43,6 +54,8 @@ export interface RunSnapshot {
 const MAX_TRACKED_TOOLS = 40;
 const MAX_TOOL_OUTPUT = 8000;
 const MAX_NOTES = 6;
+const MAX_RUN_IMAGES = 6;
+const MAX_RUN_IMAGE_BYTES = 8 * 1024 * 1024;
 const PHASE_LABELS: Record<RunPhase, string> = {
   starting: "正在启动",
   streaming: "正在生成",
@@ -69,6 +82,7 @@ export function initialSnapshot(sessionId: string, now = Date.now()): RunSnapsho
     thinking: "",
     tools: [],
     notes: [],
+    images: [],
     aborted: false,
     turns: 0,
   };
@@ -144,6 +158,30 @@ export function extractContentText(content: unknown): string {
   return String(content);
 }
 
+/** Extract base64 ImageContent blocks from a Pi message or tool result payload. */
+export function extractImageBlocks(content: unknown): Array<{ data: string; mimeType: string }> {
+  const images: Array<{ data: string; mimeType: string }> = [];
+  const visit = (value: unknown): void => {
+    if (value == null) return;
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    if (typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (record.type === "image" && typeof record.data === "string" && record.data) {
+      images.push({
+        data: record.data,
+        mimeType: typeof record.mimeType === "string" && record.mimeType ? record.mimeType : "image/png",
+      });
+      return;
+    }
+    if ("content" in record) visit(record.content);
+  };
+  visit(content);
+  return images;
+}
+
 export function summarizeArgs(args: unknown): string {
   if (args == null) return "";
   if (typeof args === "string") return truncateInline(args, 120);
@@ -178,6 +216,7 @@ export class RunTracker {
   private completedThinkings: string[] = [];
   private current: CurrentMessage | null = null;
   private noteKeys = new Set<string>();
+  private imageKeys = new Set<string>();
 
   constructor(
     sessionId: string,
@@ -458,12 +497,34 @@ export class RunTracker {
     }
   }
 
+  /** Collect ImageContent blocks emitted during the run so the presenter can send them to Feishu. */
+  private captureImages(content: unknown): void {
+    for (const image of extractImageBlocks(content)) {
+      const buffer = Buffer.from(image.data, "base64");
+      if (buffer.length === 0) continue;
+      if (buffer.length > MAX_RUN_IMAGE_BYTES) {
+        this.addNote(`图片超过 ${Math.round(MAX_RUN_IMAGE_BYTES / (1024 * 1024))} MB，未发送到飞书`);
+        continue;
+      }
+      const key = createHash("sha1").update(buffer).digest("hex");
+      if (this.imageKeys.has(key)) continue;
+      if (this.snapshot.images.length >= MAX_RUN_IMAGES) {
+        this.addNote(`本次运行最多发送 ${MAX_RUN_IMAGES} 张图片，其余图片未发送`);
+        break;
+      }
+      this.imageKeys.add(key);
+      this.snapshot.images.push({ key, mimeType: image.mimeType, data: image.data });
+      this.touch();
+    }
+  }
+
   private onMessageEnd(rawMessage: unknown): boolean {
     if (!rawMessage || typeof rawMessage !== "object") return false;
     const message = rawMessage as Record<string, unknown>;
-    if (message.role !== "assistant") return false;
-
     const content = Array.isArray(message.content) ? message.content : [];
+    // Forward images from tool results / custom / assistant messages, but never echo the user's own prompt images.
+    if (message.role !== "user") this.captureImages(content);
+    if (message.role !== "assistant") return false;
     const textParts: string[] = [];
     const thinkingParts: string[] = [];
     for (const item of content) {
@@ -540,6 +601,7 @@ export class RunTracker {
     if (typeof event.durationMs === "number" && Number.isFinite(event.durationMs)) tool.durationMs = event.durationMs;
     const output = extractContentText(event.result);
     if (output) tool.output = truncateText(output, MAX_TOOL_OUTPUT);
+    if (!isError) this.captureImages(event.result);
     this.snapshot.phase = "streaming";
     this.snapshot.statusText = isError ? `${tool.name} 执行失败，继续处理…` : "继续处理…";
     this.touch();

@@ -347,6 +347,54 @@ describe("PiFeishuGateway — streaming runs", () => {
     expect(world.fake.instances[0]!.requests.filter((request) => request.type === "prompt")).toHaveLength(1);
   });
 
+  it("sends images from Pi tool results and custom messages to Feishu when the run finishes", async () => {
+    const world = await makeWorld();
+    await send(world, "帮我看看这张图");
+    const runId = latestSentCardId(world);
+    const proc = world.fake.instances[0]!;
+    const png = Buffer.from("fake-png-bytes").toString("base64");
+    proc.emit({ type: "agent_start" });
+    proc.emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "read", args: { path: "shot.png" } });
+    proc.emit({
+      type: "tool_execution_end",
+      toolCallId: "t1",
+      toolName: "read",
+      result: { content: [{ type: "text", text: "Read image" }, { type: "image", data: png, mimeType: "image/png" }] },
+      isError: false,
+      durationMs: 5,
+    });
+    proc.emit({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: "图片已读取。" }], stopReason: "stop", usage: SAMPLE_USAGE },
+    });
+    proc.emit({ type: "agent_settled", aborted: false });
+    await waitForTitle(world, runId, "Pi · 已完成");
+    await world.gateway.idle();
+    expect(world.transport.outboundImages).toHaveLength(1);
+    expect(world.transport.outboundImages[0]!.chatId).toBe("oc_chat_1");
+    expect(world.transport.outboundImages[0]!.data.toString("base64")).toBe(png);
+    expect(world.transport.outboundImages[0]!.mimeType).toBe("image/png");
+    expect(world.transport.outboundImages[0]!.replyTo).toBeDefined();
+  });
+
+  it("warns in chat when a Pi image cannot be sent to Feishu", async () => {
+    const world = await makeWorld();
+    world.transport.failImageSends = 1;
+    await send(world, "发图失败测试");
+    const runId = latestSentCardId(world);
+    const proc = world.fake.instances[0]!;
+    const png = Buffer.from("fake-png-bytes").toString("base64");
+    proc.emit({
+      type: "message_end",
+      message: { role: "custom", content: [{ type: "image", data: png, mimeType: "image/png" }] },
+    });
+    proc.emit({ type: "agent_settled", aborted: false });
+    await waitForTitle(world, runId, "Pi · 已完成");
+    await world.gateway.idle();
+    expect(world.transport.outboundImages).toHaveLength(0);
+    expect(world.transport.markdowns.at(-1)?.markdown).toContain("未能发送到飞书");
+  });
+
   it("retries the initial card without replyTo when replying fails, and shows retry status", async () => {
     const world = await makeWorld({ transport: { failCardSends: 1 } });
     await send(world, "/menu");
