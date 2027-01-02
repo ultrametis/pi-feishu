@@ -29,6 +29,9 @@ export interface RpcSessionState {
   sessionName?: string;
   messageCount?: number;
   pendingMessageCount?: number;
+  steeringMode?: "all" | "one-at-a-time";
+  followUpMode?: "all" | "one-at-a-time";
+  autoCompactionEnabled?: boolean;
 }
 
 export interface RpcResponse {
@@ -71,7 +74,9 @@ export type RpcCommandBody =
   | { type: "get_available_models" }
   | { type: "compact"; customInstructions?: string }
   | { type: "set_session_name"; name: string }
-  | { type: "get_session_stats" }
+  | { type: "get_session_stats" | "get_commands" | "get_last_assistant_text" }
+  | { type: "cycle_model" | "get_available_thinking_levels" | "cycle_thinking_level" }
+  | { type: "set_thinking_level"; level: string }
   | { type: "extension_ui_response"; id: string; confirmed?: boolean; value?: string; cancelled?: boolean };
 
 export class PiRpcError extends Error {

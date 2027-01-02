@@ -1,4 +1,6 @@
 export type BuiltinCommandName =
+  | "settings" | "session" | "thinking" | "queue" | "commands" | "reload"
+  | "steer" | "follow-up" | "copy" | "name" | "pi"
   | "menu"
   | "help"
   | "new"
@@ -19,6 +21,18 @@ export interface ParsedCommand {
 }
 
 const SLASH_COMMANDS: Record<string, BuiltinCommandName> = {
+  settings: "settings",
+  session: "session",
+  thinking: "thinking",
+  queue: "queue",
+  commands: "commands",
+  reload: "reload",
+  steer: "steer",
+  "follow-up": "follow-up",
+  follow_up: "follow-up",
+  copy: "copy",
+  name: "name",
+  pi: "pi",
   menu: "menu",
   start: "menu",
   help: "help",
@@ -79,6 +93,8 @@ export function parseCommand(input: string): ParsedCommand | null {
     const match = /^\/([A-Za-z][\w-]*)(?:\s+([\s\S]*))?$/.exec(normalized);
     if (!match) return null;
     const rawName = (match[1] ?? "").toLowerCase();
+    if (rawName === "resume") return { name: match[2] ? "switch" : "sessions", args: (match[2] ?? "").trim() };
+    if (!Object.hasOwn(SLASH_COMMANDS, rawName)) return null;
     const name = SLASH_COMMANDS[rawName];
     if (!name) return null;
     return { name, args: (match[2] ?? "").trim() };
@@ -105,9 +121,21 @@ export function commandReference(): string {
     "/delete [编号|ID] — 删除会话",
     "/cwd [路径] — 查看/修改工作目录",
     "/model [关键词] — 选择或搜索默认模型",
+    "/model current [关键词] 或 /model next — 选择或轮换当前会话模型",
     "/stop — 停止当前任务",
     "/status — 查看状态",
-    "/compact — 压缩上下文",
+    "/settings — Pi 会话设置",
+    "/session — 会话统计",
+    "/thinking [档位|next] — 思考强度",
+    "/queue [clear] — 查看或清空待处理消息",
+    "/steer 或 /follow-up 加内容 — 本条消息引导或排队",
+    "/commands [关键词] — 查看扩展、技能和模板",
+    "/pi /命令 — 直接交给 Pi",
+    "/reload — 重载当前会话资源",
+    "/copy — 重发最近的回答",
+    "/resume [会话] — 恢复会话",
+    "/name [名称] — 查看或设置会话名",
+    "/compact [要求] — 压缩上下文",
     "/cancel — 取消等待中的输入",
   ].join("\n");
 }

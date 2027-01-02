@@ -44,7 +44,7 @@ describe("Hermes-style Typing reaction", () => {
     expect(cardTitle(world.transport.latestCards.get(runId)!)).toBe("Pi · 正在处理");
 
     // A follow-up message gets its own Typing reaction, also held until the same run settles.
-    await send(world, "再补充一点", { messageId: "om_busy_2" });
+    await send(world, "/follow-up 再补充一点", { messageId: "om_busy_2" });
     expect(world.transport.activeEmojis("om_busy_1")).toEqual(["Typing"]);
     expect(world.transport.activeEmojis("om_busy_2")).toEqual(["Typing"]);
     expect(world.transport.markdowns.at(-1)?.markdown).toContain("后续队列");
@@ -172,7 +172,7 @@ describe("Hermes-style Typing reaction", () => {
     world.transport.emitMessage({ messageId: "om_first", content: "长任务" });
     await waitFor(() => world.transport.cards.length === 1, 1000, "run card");
     const runId = world.transport.cards[0]!.messageId;
-    await send(world, "补充失败的消息", { messageId: "om_second" });
+    await send(world, "/follow-up 补充失败的消息", { messageId: "om_second" });
     expect(plain(world.transport.lastSentCard())).toContain("加入队列失败");
     expect(reactionEventsFor(world, "om_second").map((event) => `${event.type}:${event.emojiType}`)).toEqual([
       "add:Typing",

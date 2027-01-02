@@ -2,6 +2,7 @@ import type { ModelRef, PiFeishuConfig } from "../config.js";
 import {
   findSession,
   getActiveSession,
+  getBusyMode,
   getValidPending,
   recentDirectories,
   sortSessionsByRecent,
@@ -10,6 +11,7 @@ import {
   type SessionRecord,
 } from "../state.js";
 import { formatClock, shortenPath, truncateInline } from "../util/text.js";
+import type { ControlRequest } from "../pi/controls.js";
 import type { RpcModel } from "../pi/types.js";
 
 export type Card = Record<string, unknown>;
@@ -26,10 +28,11 @@ export type CardActionValue =
   | { op: "cwd_set"; path: string }
   | { op: "cwd_custom" }
   | { op: "cwd_mkdir" }
-  | { op: "model_set"; provider: string; id: string; page?: number }
-  | { op: "model_page"; page: number }
+  | { op: "model_set"; sid?: string; provider: string; id: string; page?: number }
+  | { op: "model_page"; page: number; sid?: string; query?: string }
   | { op: "model_auto" }
-  | { op: "busy_mode"; mode: "queue" | "interrupt" }
+  | ({ op: "controls"; sid?: string } & ControlRequest)
+  | { op: "busy_mode"; mode: "queue" | "steer" | "interrupt" }
   | { op: "stop"; from: "menu" | "run"; sid?: string }
   | { op: "pending_cancel" };
 
@@ -49,15 +52,15 @@ function markdown(content: string): Record<string, unknown> {
   return { tag: "div", text: { tag: "lark_md", content } };
 }
 
-function plain(content: string): Record<string, unknown> {
+export function plain(content: string): Record<string, unknown> {
   return { tag: "div", text: { tag: "plain_text", content } };
 }
 
-function note(content: string): Record<string, unknown> {
+export function note(content: string): Record<string, unknown> {
   return { tag: "note", elements: [{ tag: "plain_text", content }] };
 }
 
-function button(label: string, type: ButtonType, value: CardActionValue): Record<string, unknown> {
+export function button(label: string, type: ButtonType, value: CardActionValue): Record<string, unknown> {
   return {
     tag: "button",
     text: { tag: "plain_text", content: truncateInline(label, 36) },
@@ -66,11 +69,11 @@ function button(label: string, type: ButtonType, value: CardActionValue): Record
   };
 }
 
-function actions(buttons: Record<string, unknown>[]): Record<string, unknown> {
+export function actions(buttons: Record<string, unknown>[]): Record<string, unknown> {
   return { tag: "action", actions: buttons };
 }
 
-function baseCard(title: string, template: string, elements: Record<string, unknown>[]): Card {
+export function baseCard(title: string, template: string, elements: Record<string, unknown>[]): Card {
   return {
     config: { wide_screen_mode: true, update_multi: true },
     header: header(title, template),
@@ -145,8 +148,10 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
     lines.push(`**工作目录**：\`${chat.lastCwd ?? options.config.defaultCwd}\``);
   }
   lines.push(`**默认模型**：\`${modelLabel(defaultModel)}\``);
-  const interrupt = chat.busyMode === "interrupt";
-  lines.push(`**运行中收到新消息**：${interrupt ? "停止当前任务，清空其队列并执行新消息" : "排队，等当前任务完成"}`);
+  const mode = getBusyMode(chat);
+  const interrupt = mode === "interrupt";
+  const steer = mode === "steer";
+  lines.push(`**运行中收到新消息**：${interrupt ? "停止当前任务，清空其队列并执行新消息" : steer ? "引导，在下一轮推理前补充要求" : "排队，等当前任务完成"}`);
   const status = options.running ? "⏳ 正在运行任务" : "🟢 空闲";
   lines.push(`**运行状态**：${status}`);
   elements.push(markdown(lines.join("\n")));
@@ -174,10 +179,17 @@ export function buildMainMenuCard(chat: ChatState, options: MainMenuOptions): Ca
   );
   elements.push(
     actions([
-      button(interrupt ? "排队等待" : "✓ 排队等待", interrupt ? "default" : "primary", { op: "busy_mode", mode: "queue" }),
+      button(interrupt || steer ? "排队等待" : "✓ 排队等待", interrupt || steer ? "default" : "primary", { op: "busy_mode", mode: "queue" }),
+      button(steer ? "✓ 引导任务" : "引导任务", steer ? "primary" : "default", { op: "busy_mode", mode: "steer" }),
       button(interrupt ? "✓ 中断并执行" : "中断并执行", interrupt ? "primary" : "default", { op: "busy_mode", mode: "interrupt" }),
     ]),
   );
+  elements.push(actions([
+    button("Pi 设置", "default", { op: "controls", view: "settings" }),
+    button("思考强度", "default", { op: "controls", view: "thinking" }),
+    button("会话统计", "default", { op: "controls", view: "session" }),
+    button("扩展命令", "default", { op: "controls", view: "commands" }),
+  ]));
   elements.push(note("直接发送任务即可让 Pi 开始工作；群聊中请 @我。发送 /menu 可随时打开此菜单。"));
   return baseCard("Pi 编程助手", "blue", elements);
 }
@@ -392,6 +404,8 @@ export interface ModelsCardOptions {
   banner?: string;
   error?: string;
   filterLabel?: string;
+  sid?: string;
+  query?: string;
 }
 
 export function sortModels(models: RpcModel[]): RpcModel[] {
@@ -404,6 +418,7 @@ export function sortModels(models: RpcModel[]): RpcModel[] {
 
 export function buildModelsCard(chat: ChatState, modelsInput: RpcModel[], requestedPage: number, options: ModelsCardOptions): Card {
   const models = sortModels(modelsInput);
+  const { sid, query } = options;
   const active = getActiveSession(chat);
   const currentModel = active?.model ?? options.defaultModel ?? null;
   const elements: Record<string, unknown>[] = [];
@@ -420,7 +435,7 @@ export function buildModelsCard(chat: ChatState, modelsInput: RpcModel[], reques
     const totalPages = Math.max(1, Math.ceil(models.length / MODELS_PAGE_SIZE));
     const page = Math.min(Math.max(0, Math.floor(requestedPage) || 0), totalPages - 1);
     const slice = models.slice(page * MODELS_PAGE_SIZE, page * MODELS_PAGE_SIZE + MODELS_PAGE_SIZE);
-    elements.push(markdown(`**选择模型**（第 ${page + 1}/${totalPages} 页）· 点击后立即设为默认模型并应用到当前会话`));
+    elements.push(markdown(`**选择模型**（第 ${page + 1}/${totalPages} 页）· ${sid ? "仅修改当前会话" : "点击后立即设为默认模型并应用到当前会话"}`));
     for (let offset = 0; offset < slice.length; offset += 2) {
       const row: Record<string, unknown>[] = [];
       const pair = slice.slice(offset, offset + 2);
@@ -432,6 +447,7 @@ export function buildModelsCard(chat: ChatState, modelsInput: RpcModel[], reques
         row.push(
           button(`${selected ? "✓ " : ""}${number + 1}. ${model.provider} · ${name}`, selected ? "primary" : "default", {
             op: "model_set",
+            ...(sid ? { sid } : {}),
             provider: model.provider,
             id: model.id,
             page,
@@ -441,19 +457,24 @@ export function buildModelsCard(chat: ChatState, modelsInput: RpcModel[], reques
       elements.push(actions(row));
     }
     const navButtons: Record<string, unknown>[] = [];
-    if (page > 0) navButtons.push(button("上一页", "default", { op: "model_page", page: page - 1 }));
-    if (page < totalPages - 1) navButtons.push(button("下一页", "default", { op: "model_page", page: page + 1 }));
-    navButtons.push(button("自动选择（清除默认）", "default", { op: "model_auto" }));
+    if (page > 0) navButtons.push(button("上一页", "default", { op: "model_page", page: page - 1, sid, query }));
+    if (page < totalPages - 1) navButtons.push(button("下一页", "default", { op: "model_page", page: page + 1, sid, query }));
+    if (!sid) navButtons.push(button("自动选择（清除默认）", "default", { op: "model_auto" }));
     navButtons.push(button("返回主菜单", "default", { op: "nav", to: "main" }));
     elements.push(actions(navButtons));
   }
-  if (models.length === 0) {
+  if (models.length === 0 && !sid) {
     elements.push(
       actions([
         button("自动选择（清除默认）", "default", { op: "model_auto" }),
         button("返回主菜单", "default", { op: "nav", to: "main" }),
       ]),
     );
+  }
+  if (sid) {
+    elements.push(actions([button("返回 Pi 设置", "default", { op: "controls", view: "settings", sid })]));
+    elements.push(note("只修改当前会话。也可以发送 /model current 加模型名称。"));
+    return baseCard("当前会话模型", "blue", elements);
   }
   elements.push(note("「默认模型」决定新会话使用的模型；切换也会应用到当前会话。也可以在聊天中发送 /model <关键词> 快速搜索。"));
   return baseCard("默认模型", "blue", elements);
@@ -465,7 +486,7 @@ export function buildModelsCard(chat: ChatState, modelsInput: RpcModel[], reques
 
 export function buildHelpCard(): Card {
   const lines = [
-    "**直接发消息**：发送任意文字（可带图片）即可让 Pi 在当前会话中工作；在主菜单选择「排队等待」或「中断并执行」，决定任务运行中如何处理新消息。",
+    "**直接发消息**：发送任意文字（可带图片）即可让 Pi 在当前会话中工作；运行中默认「引导任务」，可在主菜单改为「排队等待」或「中断并执行」。",
     "",
     "**斜杠命令**",
     "• `/menu` `/help` — 打开交互菜单 / 查看帮助",
@@ -478,7 +499,15 @@ export function buildHelpCard(): Card {
     "• `/model [关键词]` — 打开默认模型菜单，或按关键词搜索并切换",
     "• `/stop` — 中止当前会话正在运行的任务",
     "• `/status` — 查看会话与运行状态",
-    "• `/compact` — 压缩当前会话上下文",
+    "• `/settings` · `/session` — Pi 设置与会话统计",
+    "• `/thinking [档位|next]` · `/model next` — 调整思考强度或轮换当前模型",
+    "• `/model current [关键词]` — 只切换当前会话的模型",
+    "• `/queue [clear]` — 查看或清空待处理消息",
+    "• `/steer 内容` · `/follow-up 内容` — 单次引导或排队",
+    "• `/commands [关键词]` · `/reload` — 查看或重载扩展、模板与技能",
+    "• `/pi /命令` — 绕过网关同名命令，直接交给 Pi",
+    "• `/name [名称]` · `/resume [会话]` — 查看或修改名称、恢复会话",
+    "• `/compact [要求]` · `/copy` — 压缩上下文或重发最近的回答",
     "• `/cancel` — 取消等待中的目录/名称输入",
     "",
     "其他 `/xxx` 会原样交给 Pi（例如扩展命令、技能和提示模板）。",

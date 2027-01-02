@@ -38,6 +38,8 @@ export class FakePiProcess implements PiAgentProcess {
   startCount = 0;
   stopCount = 0;
   requests: RpcCommandBody[] = [];
+  queued = { steering: [] as string[], followUp: [] as string[] };
+  commands: Array<{ name: string; source: string; description?: string }> = [];
   state: RpcSessionState;
   exitHandlers = new Set<(info: PiProcessExit) => void>();
   eventHandlers = new Set<(event: Record<string, unknown>) => void>();
@@ -107,7 +109,25 @@ export class FakePiProcess implements PiAgentProcess {
     this.requests.push(command);
     switch (command.type) {
       case "get_state":
-        return { ...this.state } as T;
+        return { ...this.state, pendingMessageCount: this.queued.steering.length + this.queued.followUp.length } as T;
+      case "get_available_thinking_levels":
+        return { levels: this.state.model?.reasoning ? ["off", "low", "medium", "high"] : ["off"] } as T;
+      case "set_thinking_level":
+        this.state.thinkingLevel = command.level;
+        return {} as T;
+      case "cycle_thinking_level":
+        this.state.thinkingLevel = "low";
+        return { level: "low" } as T;
+      case "get_commands":
+        return { commands: this.commands } as T;
+      case "steer":
+        this.queued.steering.push(command.message);
+        return { disposition: "queued" } as T;
+      case "clear_queue": {
+        const removed = this.queued;
+        this.queued = { steering: [], followUp: [] };
+        return removed as T;
+      }
       case "set_model": {
         if (this.behavior.failSetModel) throw new PiRpcError(this.behavior.failSetModel, "set_model");
         const model = this.models.find((item) => item.provider === command.provider && item.id === command.modelId);
@@ -128,6 +148,7 @@ export class FakePiProcess implements PiAgentProcess {
       }
       case "follow_up": {
         if (this.behavior.onFollowUp) await this.behavior.onFollowUp(this, command);
+        this.queued.followUp.push(command.message);
         return { disposition: "queued" } as T;
       }
       case "abort": {

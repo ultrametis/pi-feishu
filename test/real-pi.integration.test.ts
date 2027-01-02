@@ -57,7 +57,7 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
               authHeader: true,
               models: [
                 { id: "mock-sonnet", name: "Mock Sonnet", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
-                { id: "mock-fast", name: "Mock Fast", reasoning: false, input: ["text"], contextWindow: 128000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+                { id: "mock-fast", name: "Mock Fast", reasoning: true, input: ["text"], contextWindow: 128000, maxTokens: 4096, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
               ],
             },
           },
@@ -66,6 +66,16 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
         2,
       ),
     );
+    fs.mkdirSync(path.join(agentDir, "prompts"));
+    fs.writeFileSync(path.join(agentDir, "prompts", "test-template.md"), "RENDERED $ARGUMENTS");
+    fs.mkdirSync(path.join(agentDir, "extensions"));
+    fs.writeFileSync(path.join(agentDir, "extensions", "test.ts"), `
+      export default function(pi) {
+        pi.registerCommand("hello-test", { description: "Test command", handler: async (args, ctx) => {
+          ctx.ui.notify("echo " + args, "info");
+        } });
+      }
+    `);
     previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.PI_CODING_AGENT_DIR = agentDir;
   });
@@ -154,6 +164,50 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
     await waitFor(() => world.transport.cards.length > before, timeoutMs, `new card for "${content.slice(0, 24)}"`);
     return world.transport.cards.at(-1)!.messageId;
   }
+
+  it("reads Pi capabilities and runs extensions, templates and session controls", async () => {
+    const world = await createRealWorld();
+    const read = async (command: string) => {
+      const id = await sendAndGetCard(world, command, 15_000);
+      await world.gateway.idle();
+      return plain(world.transport.latestCards.get(id));
+    };
+    expect(await read("/commands hello-test")).toContain("/hello-test");
+    expect(await read("/hello-test pi")).toContain("echo pi");
+    expect(await read("/commands test-template")).toContain("/test-template");
+    expect(await read("/thinking")).toContain("off");
+    expect(mock.requests).toHaveLength(0);
+    const run = await sendAndGetCard(world, "/test-template hello");
+    await waitForTitle(world, run, "Pi · 已完成", 15_000);
+    expect(plain(world.transport.latestCards.get(run))).toContain("RENDERED hello");
+    expect(await read("/session")).toContain("累计 Token");
+    expect(await read("/model next")).toContain("mock-fast");
+    expect(await read("/model current mock-sonnet")).toContain("当前会话已切换");
+    expect(await read("/model current mock-fast")).toContain("当前会话已切换");
+    expect(world.configStore.data.defaultModel?.id).toBe("mock-sonnet");
+    expect(await read("/thinking high")).toContain("✓ high");
+    expect(await read("/reload")).toContain("重新加载");
+    expect(await read("/thinking")).toContain("✓ high");
+    world.transport.emitMessage({ content: "/copy", chatId: "oc_real" });
+    await world.gateway.idle();
+    expect(world.transport.markdowns.at(-1)?.markdown).toContain("RENDERED hello");
+  }, 40_000);
+
+  it("reads and clears native steering and follow-up queues without aborting", async () => {
+    const world = await createRealWorld();
+    const run = await sendAndGetCard(world, "SLOW_STREAM 运行过程中测试消息队列");
+    await waitFor(() => mock.requests.length === 1, 15_000);
+    for (const content of ["first", "/follow-up second"]) {
+      world.transport.emitMessage({ content, chatId: "oc_real" });
+      await world.gateway.idle();
+    }
+    const queue = await sendAndGetCard(world, "/queue");
+    expect(plain(world.transport.latestCards.get(queue))).toContain("待处理  2 条");
+    const cleared = await sendAndGetCard(world, "/queue clear");
+    expect(plain(world.transport.latestCards.get(cleared))).toContain("已清空 2 条");
+    await waitForTitle(world, run, "Pi · 已完成", 15_000);
+    expect(mock.requests).toHaveLength(1);
+  }, 40_000);
 
   it("streams real text deltas and completes a real bash tool-call round trip", async () => {
     const world = await createRealWorld();
@@ -252,7 +306,7 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
     const world = await createRealWorld();
     const oldId = await sendAndGetCard(world, "SLOW_STREAM 正在执行很长的旧任务，请稍等");
     await waitFor(() => mock.requests.length === 1, 15_000);
-    world.transport.emitMessage({ chatId: "oc_real", content: "旧队列消息" });
+    world.transport.emitMessage({ chatId: "oc_real", content: "/follow-up 旧队列消息" });
     await world.gateway.idle();
     const menu = await sendAndGetCard(world, "/menu");
     world.transport.emitCardAction({ op: "busy_mode", mode: "interrupt" }, { chatId: "oc_real", messageId: menu });

@@ -34,7 +34,7 @@ describe("PiFeishuGateway — streaming runs", () => {
     await send(world, "/menu");
     const menu = latestSentCardId(world);
     const mode = (value: string) => findButton(world.transport.latestCards.get(menu), v => v.op === "busy_mode" && v.mode === value)!;
-    expect(plain(lastCard(world))).toContain("排队");
+    expect(plain(lastCard(world))).toContain("✓ 引导任务");
     await click(world, mode("interrupt"), { messageId: menu });
     const proc = world.fake.instances[0]!;
     expect(proc.requests.at(-1)?.type).toBe("prompt");
@@ -421,7 +421,7 @@ describe("PiFeishuGateway — streaming runs", () => {
     proc.emit({ type: "message_start", message: { role: "assistant", content: [] } });
     proc.emit({ type: "message_update", assistantMessageEvent: assistantMessageEvent("text_delta", { contentIndex: 0, delta: "先做事" }) });
     await waitForCardText(world, runId, "先做事");
-    await send(world, "接着做第二件事");
+    await send(world, "/follow-up 接着做第二件事");
     expect(world.transport.markdowns.at(-1)?.markdown).toContain("后续队列");
     await waitForTitle(world, runId, "Pi · 已完成");
     await world.gateway.idle();

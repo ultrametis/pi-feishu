@@ -27,7 +27,7 @@ describe("PiFeishuGateway — menus and navigation", () => {
     expect(menuRecord.replyTo).toBeDefined();
     expect(cardText(menuRecord.card)).toContain("尚未选择会话");
     const menuOps = buttons(menuRecord.card).map((value) => value.op);
-    expect(menuOps).toEqual(["session_new", "nav", "nav", "nav", "stop", "nav", "nav", "busy_mode", "busy_mode"]);
+    expect(menuOps).toEqual(["session_new", "nav", "nav", "nav", "stop", "nav", "nav", "busy_mode", "busy_mode", "busy_mode", "controls", "controls", "controls", "controls"]);
     const menuId = menuRecord.messageId;
 
     await click(world, { op: "nav", to: "sessions" }, { messageId: menuId });
@@ -263,19 +263,19 @@ describe("PiFeishuGateway — multi-session management", () => {
 
     await send(world, `/switch ${running.id}`);
     expect(chat().activeSessionId).toBe(running.id);
-    // Prompting the active running session queues a follow-up instead of starting a second run.
+    // An unconfigured chat steers the active run, just like Enter in Pi.
     await send(world, "顺便补充一点");
-    expect(world.transport.markdowns.at(-1)?.markdown).toContain("后续队列");
-    expect(runningProc.requests.at(-1)).toMatchObject({ type: "follow_up", message: "顺便补充一点" });
+    expect(world.transport.markdowns.at(-1)?.markdown).toContain("发送引导");
+    expect(runningProc.requests.at(-1)).toMatchObject({ type: "steer", message: "顺便补充一点" });
     await sleep(20);
-    expect(plain(world.transport.latestCards.get(runId))).toContain("已加入队列");
+    expect(plain(world.transport.latestCards.get(runId))).toContain("已发送引导");
 
     emitTextRun(runningProc, "long done");
     await waitForTitle(world, runId, "Pi · 已完成");
     await world.gateway.idle();
     const finalCard = world.transport.latestCards.get(runId)!;
     expect(plain(finalCard)).toContain("long done");
-    expect(plain(finalCard)).toContain("已加入队列");
+    expect(plain(finalCard)).toContain("已发送引导");
     expect(world.manager.isRunning(running.id)).toBe(false);
 
     await send(world, "/sessions");

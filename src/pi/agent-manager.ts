@@ -12,6 +12,7 @@ import {
 import type { Logger } from "../util/logger.js";
 import { gatewayCwd, truncateInline, validateDirectory } from "../util/text.js";
 import { PiRpcError, type ExtensionUiRequest, type ImageInput, type PiAgentProcess, type PiProcessExit, type PiProcessFactory, type PromptResult, type RpcModel, type RpcSessionState } from "./types.js";
+import { readControls, type ControlRequest, type ControlSnapshot } from "./controls.js";
 import { spawnPiProcess } from "./process.js";
 import { RunTracker, isTerminalPhase, type RunSnapshot } from "./run-state.js";
 
@@ -249,6 +250,7 @@ export class AgentManager {
     if (live?.run) throw new Error("当前会话有任务正在运行");
     if (live) await this.stopLive(live);
     delete record.model;
+    delete record.thinkingLevel;
     record.autoModel = true;
     this.stateStore.save();
   }
@@ -258,6 +260,8 @@ export class AgentManager {
     const live = this.live.get(record.id);
     if (live?.run) throw new Error("当前会话有任务正在运行，请先停止任务（/stop）再切换模型");
     const previous = record.model;
+    const previousThinking = record.thinkingLevel;
+    delete record.thinkingLevel;
     const wasAuto = record.autoModel;
     delete record.autoModel;
     record.model = { ...ref };
@@ -266,6 +270,7 @@ export class AgentManager {
       const ready = await this.ensureLive(chatId, record);
       await this.withOperation(ready, () => ready.proc.request({ type: "set_model", provider: ref.provider, modelId: ref.id }, 20_000));
     } catch (error) {
+      if (previousThinking) record.thinkingLevel = previousThinking;
       if (wasAuto) record.autoModel = true;
       if (previous) record.model = previous;
       else delete record.model;
@@ -379,16 +384,16 @@ export class AgentManager {
     return { disposition };
   }
 
-  async followUp(chatId: string, sessionId: string, text: string, images?: ImageInput[]): Promise<{ disposition: PromptDisposition }> {
+  async followUp(chatId: string, sessionId: string, text: string, images?: ImageInput[], mode: "steer" | "follow_up" = "follow_up"): Promise<{ disposition: PromptDisposition }> {
     const record = this.requireSession(chatId, sessionId);
     const live = await this.ensureLive(chatId, record);
     this.assertOpen();
     const activeRun = live.run;
     if (!activeRun) throw new Error("当前会话没有正在运行的任务");
-    const result = await live.proc.request<{ disposition: PromptDisposition }>({ type: "follow_up", message: text, images }, FOLLOW_UP_TIMEOUT_MS);
+    const result = await live.proc.request<{ disposition: PromptDisposition }>({ type: mode, message: text, images }, FOLLOW_UP_TIMEOUT_MS);
     // The run may settle while the follow-up request is in flight; only annotate it if it is still active.
-    if (live.run === activeRun) {
-      activeRun.tracker.addNote(`已加入队列：${truncateInline(text, 80)}`);
+    if (live.run === activeRun && result?.disposition !== "handled") {
+      activeRun.tracker.addNote(`${mode === "steer" ? "已发送引导" : "已加入队列"}：${truncateInline(text, 80)}`);
       activeRun.callbacks?.onUpdate?.(activeRun.tracker.snapshot);
     }
     return { disposition: result?.disposition ?? "queued" };
@@ -445,11 +450,39 @@ export class AgentManager {
     return true;
   }
 
-  async compact(chatId: string, sessionId: string): Promise<void> {
+  async lastAnswer(chatId: string, sessionId: string): Promise<string | null> {
+    const live = await this.ensureLive(chatId, this.requireSession(chatId, sessionId));
+    const result = await this.withOperation(live, () => live.proc.request<{ text: string | null }>({ type: "get_last_assistant_text" }));
+    return result.text;
+  }
+
+  async controls(chatId: string, sessionId: string, request: ControlRequest): Promise<ControlSnapshot> {
+    const record = this.requireSession(chatId, sessionId);
+    const existing = this.live.get(sessionId);
+    if (existing?.run && (request.change === "model" || request.change === "thinking" || request.change === "reload")) {
+      throw new Error("任务运行中，请先等待完成或发送 /stop");
+    }
+    if (request.change === "reload" && existing) await this.stopLive(existing);
+    const live = await this.ensureLive(chatId, record);
+    return this.withOperation(live, async () => {
+      const data = await readControls(live.proc, request);
+      const model = data.state.model;
+      if (model?.provider && model.id && model.provider !== "unknown" && model.id !== "unknown") {
+        record.model = { provider: model.provider, id: model.id };
+      }
+      if ((request.change === "thinking" && !data.notice) || request.change === "model") {
+        record.thinkingLevel = data.state.thinkingLevel;
+      }
+      this.stateStore.save();
+      return data;
+    });
+  }
+
+  async compact(chatId: string, sessionId: string, customInstructions?: string): Promise<void> {
     const record = this.requireSession(chatId, sessionId);
     const live = await this.ensureLive(chatId, record);
     if (live.run) throw new Error("当前会话有任务正在运行，请先停止任务（/stop）再压缩上下文");
-    await this.withOperation(live, () => live.proc.request({ type: "compact" }, 120_000));
+    await this.withOperation(live, () => live.proc.request({ type: "compact", ...(customInstructions ? { customInstructions } : {}) }, 120_000));
   }
 
   async shutdown(): Promise<void> {
@@ -603,6 +636,9 @@ export class AgentManager {
     }
 
     if (record.model) delete record.autoModel;
+    if (record.thinkingLevel) {
+      await proc.request({ type: "set_thinking_level", level: record.thinkingLevel });
+    }
     if (state.sessionName !== record.name) {
       try {
         await proc.request({ type: "set_session_name", name: record.name }, 10_000);

@@ -1,9 +1,12 @@
+import { CONTROL_VIEWS, type ControlRequest } from "../pi/controls.js";
+import { buildControlCard } from "./control-card.js";
 import { prepareNewDirectory, validateCwdInput } from "./directories.js";
 import type { ConfigStore, ModelRef, PiFeishuConfig } from "../config.js";
 import {
   PENDING_TTL_MS,
   findSession,
   getActiveSession,
+  getBusyMode,
   getValidPending,
   sortSessionsByRecent,
   type ChatState,
@@ -74,8 +77,9 @@ export class PiFeishuGateway {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly seenMessages = new Map<string, number>();
+  private readonly queuedReactions = new WeakMap<RunCardPresenter, { steer: BusyReaction[]; followUp: BusyReaction[] }>();
   private readonly activePresenters = new Map<string, RunCardPresenter>();
-  private modelCache: { at: number; models: RpcModel[] } | null = null;
+  private modelCache: { key: string; at: number; models: RpcModel[] } | null = null;
   private started = false;
   private stopped = false;
 
@@ -288,13 +292,24 @@ export class PiFeishuGateway {
       }
 
       const command = parseCommand(text);
+      const hasImages = message.resources.some((resource) => resource.type === "image");
+      if (command && (command.name === "steer" || command.name === "follow-up" || command.name === "pi")) {
+        if ((!hasImages && !command.args) || (command.name === "pi" && !command.args.startsWith("/"))) {
+          await this.replyMain(message, chat, { error: command.name === "pi" ? "用法：/pi /命令 [参数]" : "请提供文字或图片。" });
+          await reaction?.finish("done");
+          return;
+        }
+        const mode = command.name === "pi" ? undefined : command.name === "steer" ? "steer" : "queue";
+        const handedOff = await this.startPrompt(message, chat, command.args, reaction, mode);
+        if (!handedOff) await reaction?.finish("done");
+        return;
+      }
       if (command) {
         await this.executeCommand(message, chat, command);
         await reaction?.finish("done");
         return;
       }
 
-      const hasImages = message.resources.some((resource) => resource.type === "image");
       if (!text && !hasImages) {
         if (message.resources.length > 0) {
           await this.replyMain(message, chat, { error: `暂不支持这种消息类型（${message.resources.map((r) => r.type).join("、")}），请发送文字或图片。` });
@@ -406,7 +421,7 @@ export class PiFeishuGateway {
   }
 
   /** Returns true when the message's Typing reaction was handed off to a run (or already settled here). */
-  private async startPrompt(message: IncomingMessage, chat: ChatState, rawText: string, reaction: BusyReaction | null): Promise<boolean> {
+  private async startPrompt(message: IncomingMessage, chat: ChatState, rawText: string, reaction: BusyReaction | null, mode = getBusyMode(chat)): Promise<boolean> {
     const { images, failed } = await this.collectImages(message);
     for (const resource of message.resources) {
       if (resource.type === "image") rawText = rawText.replaceAll(`![image](${resource.fileKey})`, "").trim();
@@ -431,7 +446,7 @@ export class PiFeishuGateway {
     const promptText = rawText || "请查看并处理这张图片。";
 
     if (this.stopped) return false;
-    if (this.manager.isRunning(active.id) && chat.busyMode === "interrupt") {
+    if (this.manager.isRunning(active.id) && mode === "interrupt") {
       try {
         await this.manager.interrupt(chat.chatId, active.id);
       } catch (error) {
@@ -443,7 +458,11 @@ export class PiFeishuGateway {
     } else if (this.manager.isRunning(active.id)) {
       let followUpAccepted = false;
       try {
-        await this.manager.followUp(chat.chatId, active.id, promptText, images.length > 0 ? images : undefined);
+        const result = await this.manager.followUp(chat.chatId, active.id, promptText, images.length > 0 ? images : undefined, mode === "steer" ? "steer" : "follow_up");
+        if (result.disposition === "handled") {
+          await this.sendMarkdown(message.chatId, "本条消息已由 Pi 扩展处理。", message.messageId);
+          return false;
+        }
         followUpAccepted = true;
       } catch (error) {
         // The run may have settled between the check and the follow-up request.
@@ -457,12 +476,16 @@ export class PiFeishuGateway {
       if (followUpAccepted) {
         const presenter = this.activePresenters.get(active.id);
         if (presenter && reaction) {
-          // Keep Typing until the original run's final card is delivered, since this message is processed by that run.
+          const queued = this.queuedReactions.get(presenter) ?? { steer: [], followUp: [] };
+          queued[mode === "steer" ? "steer" : "followUp"].push(reaction);
+          this.queuedReactions.set(presenter, queued);
           presenter.onSettled((snapshot) => this.settleReaction(reaction, snapshot));
         } else {
           await reaction?.finish("done");
         }
-        await this.sendMarkdown(message.chatId, `⏳ 已把这条消息加入会话「${active.name}」的后续队列，当前任务结束后会继续处理。`, message.messageId);
+        await this.sendMarkdown(message.chatId, mode === "steer"
+          ? `已向会话「${active.name}」发送引导，将在下一轮推理前处理。`
+          : `⏳ 已把这条消息加入会话「${active.name}」的后续队列，当前任务结束后会继续处理。`, message.messageId);
         return true;
       }
     }
@@ -539,6 +562,34 @@ export class PiFeishuGateway {
       return;
     }
     switch (command.name) {
+      case "settings":
+      case "session":
+      case "commands":
+      case "thinking":
+      case "queue":
+      case "reload": {
+        if (command.name === "queue" && command.args && command.args !== "clear") {
+          await this.replyMain(message, chat, { error: "用 /queue 查看队列，或用 /queue clear 清空待处理消息。" });
+          return;
+        }
+        const view = command.name === "reload" ? "commands" : command.name;
+        const change = command.name === "reload" ? "reload" : view === "thinking" && command.args ? "thinking"
+          : view === "queue" && command.args === "clear" ? "clear" : undefined;
+        const card = await this.controlCard(chat, { view, change, level: view === "thinking" ? command.args : undefined,
+          query: view === "commands" ? command.args : undefined });
+        await this.replyCard(chat.chatId, card, message.messageId);
+        return;
+      }
+      case "copy": {
+        const record = getActiveSession(chat);
+        try {
+          const answer = record && await this.manager.lastAnswer(chat.chatId, record.id);
+          await this.sendMarkdown(chat.chatId, answer || "当前会话暂无文字回答。", message.messageId);
+        } catch (error) {
+          await this.replyMain(message, chat, { error: errorMessage(error) });
+        }
+        return;
+      }
       case "menu":
       case "status": {
         await this.replyMain(message, chat);
@@ -577,8 +628,13 @@ export class PiFeishuGateway {
         await this.replyMain(message, chat, { banner: `✅ 已切换到会话 **${record.name}**（\`${record.id}\`）。\n工作目录：${inlineCode(record.cwd)}` });
         return;
       }
+      case "name":
       case "rename": {
         const active = getActiveSession(chat);
+        if (command.name === "name" && !command.args) {
+          await this.replyMain(message, chat, { banner: active ? `当前会话名称：${inlineCode(active.name)}` : "还没有活动会话。" });
+          return;
+        }
         if (!active) {
           await this.replyMain(message, chat, { error: "当前没有活动会话，无法重命名。" });
           return;
@@ -643,7 +699,7 @@ export class PiFeishuGateway {
         return;
       }
       case "compact": {
-        await this.compactActive(message, chat);
+        await this.compactActive(message, chat, command.args);
         return;
       }
       case "cancel": {
@@ -668,8 +724,14 @@ export class PiFeishuGateway {
   }
 
   private async handleModelQuery(message: IncomingMessage, chat: ChatState, query: string): Promise<void> {
-    const trimmed = query.trim();
-    if (/^(auto|自动|自动选择|reset|清除)$/i.test(trimmed)) {
+    const currentOnly = /^current(?:\s|$)/i.test(query.trim());
+    const trimmed = currentOnly ? query.trim().slice(7).trim() : query.trim();
+    const sid = currentOnly ? (getActiveSession(chat) ?? this.manager.createSession(chat.chatId, { preservePending: true })).id : undefined;
+    if (!currentOnly && trimmed.toLowerCase() === "next") {
+      await this.replyCard(chat.chatId, await this.controlCard(chat, { view: "settings", change: "model" }), message.messageId);
+      return;
+    }
+    if (!currentOnly && /^(auto|自动|自动选择|reset|清除)$/i.test(trimmed)) {
       await this.clearDefaultModel(message, chat);
       return;
     }
@@ -677,28 +739,33 @@ export class PiFeishuGateway {
     try {
       models = await this.loadModels(chat);
     } catch (error) {
-      await this.replyCard(message.chatId, this.modelsCard(chat, [], 0, { error: `无法获取模型列表：${errorMessage(error)}` }), message.messageId);
+      await this.replyCard(message.chatId, this.modelsCard(chat, [], 0, { sid, error: `无法获取模型列表：${errorMessage(error)}` }), message.messageId);
       return;
     }
     const matches = filterModels(models, trimmed);
     if (matches.length === 0) {
       await this.replyCard(
         message.chatId,
-        this.modelsCard(chat, [], 0, { error: `没有找到匹配“${trimmed}”的模型。`, filterLabel: `“${trimmed}”` }),
+        this.modelsCard(chat, [], 0, { sid, error: `没有找到匹配“${trimmed}”的模型。`, filterLabel: `“${trimmed}”` }),
         message.messageId,
       );
       return;
     }
-    if (matches.length === 1) {
-      await this.setModelFromCommand(message, chat, matches[0]!);
+    if (matches.length === 1 && trimmed) {
+      await this.setModelFromCommand(message, chat, matches[0]!, sid);
       return;
     }
-    await this.replyCard(message.chatId, this.modelsCard(chat, matches, 0, { filterLabel: `“${trimmed}”` }), message.messageId);
+    await this.replyCard(message.chatId, this.modelsCard(chat, matches, 0, { sid, query: trimmed, filterLabel: trimmed ? `“${trimmed}”` : undefined }), message.messageId);
   }
 
-  private async setModelFromCommand(message: IncomingMessage, chat: ChatState, model: RpcModel): Promise<void> {
+  private async setModelFromCommand(message: IncomingMessage, chat: ChatState, model: RpcModel, sid?: string): Promise<void> {
     const ref: ModelRef = { provider: model.provider, id: model.id };
     try {
+      if (sid) {
+        await this.manager.setSessionModel(chat.chatId, sid, ref);
+        await this.replyMain(message, chat, { banner: `当前会话已切换为 ${inlineCode(modelLabel(ref))}，默认模型保持不变。` });
+        return;
+      }
       await this.applyModel(chat, ref);
       const active = getActiveSession(chat);
       await this.replyMain(message, chat, {
@@ -729,7 +796,7 @@ export class PiFeishuGateway {
     return "✅ 已清除默认模型，新建会话将由 Pi 自动选择模型。";
   }
 
-  private async compactActive(message: IncomingMessage, chat: ChatState): Promise<void> {
+  private async compactActive(message: IncomingMessage, chat: ChatState, instructions: string): Promise<void> {
     const active = getActiveSession(chat);
     if (!active) {
       await this.replyMain(message, chat, { error: "当前没有活动会话。" });
@@ -751,7 +818,7 @@ export class PiFeishuGateway {
       return;
     }
     try {
-      await this.manager.compact(chat.chatId, active.id);
+      await this.manager.compact(chat.chatId, active.id, instructions);
       await this.safeUpdate(placeholder.messageId, this.mainCard(chat, { banner: "✅ 上下文已压缩。" }));
     } catch (error) {
       await this.safeUpdate(placeholder.messageId, this.mainCard(chat, { error: `压缩上下文失败：${errorMessage(error)}` }));
@@ -772,13 +839,32 @@ export class PiFeishuGateway {
       return;
     }
 
+    if ((action.op === "model_set" || action.op === "model_page") && action.sid && action.sid !== chat.activeSessionId) {
+      await update(this.mainCard(chat, { error: "会话已切换，请重新选择模型。" }));
+      return;
+    }
+    if (action.op === "controls") {
+      if (!CONTROL_VIEWS.includes(action.view)) return;
+      if (action.change && !(
+        (action.view === "thinking" && action.change === "thinking" && typeof action.level === "string") ||
+        (action.view === "settings" && action.change === "model") ||
+        (action.view === "queue" && action.change === "clear") ||
+        (action.view === "commands" && action.change === "reload")
+      )) return;
+      if ((action.change || action.sid) && (!action.sid || action.sid !== chat.activeSessionId)) {
+        await update(this.mainCard(chat, { error: "会话已切换，请在当前会话重新操作。" }));
+        return;
+      }
+      await update(await this.controlCard(chat, action));
+      return;
+    }
     if (action.op === "busy_mode") {
-      if (action.mode !== "queue" && action.mode !== "interrupt") return;
+      if (action.mode !== "queue" && action.mode !== "interrupt" && action.mode !== "steer") return;
       chat.busyMode = action.mode;
       this.stateStore.save();
       await update(this.mainCard(chat, { banner: action.mode === "interrupt"
         ? "已启用中断模式。下次发来新任务时，将停止当前任务并清空其队列。"
-        : "本聊天的新任务将在当前任务完成后执行。" }));
+        : action.mode === "steer" ? "新消息将在当前轮工具执行后、下一轮推理前交给 Pi。" : "本聊天的新任务将在当前任务完成后执行。" }));
       return;
     }
     const pendingBefore = getValidPending(chat, this.now());
@@ -912,7 +998,7 @@ export class PiFeishuGateway {
         return;
       }
       case "model_page": {
-        await this.showModelPage(chat, update, typeof action.page === "number" ? action.page : 0);
+        await this.showModelPage(chat, update, typeof action.page === "number" ? action.page : 0, action.sid, action.query);
         return;
       }
       case "model_set": {
@@ -924,6 +1010,11 @@ export class PiFeishuGateway {
         }
         const ref: ModelRef = { provider, id };
         try {
+          if (action.sid) {
+            await this.manager.setSessionModel(chat.chatId, action.sid, ref);
+            await update(this.mainCard(chat, { banner: `当前会话已切换为 ${inlineCode(modelLabel(ref))}，默认模型保持不变。` }));
+            return;
+          }
           await this.applyModel(chat, ref);
           const active = getActiveSession(chat);
           await update(
@@ -932,8 +1023,8 @@ export class PiFeishuGateway {
             }),
           );
         } catch (error) {
-          const models = this.modelCache?.models ?? [];
-          await update(this.modelsCard(chat, models, typeof action.page === "number" ? action.page : 0, { error: `切换模型失败：${errorMessage(error)}` }));
+          const models = await this.loadModels(chat).catch(() => []);
+          await update(this.modelsCard(chat, models, typeof action.page === "number" ? action.page : 0, { sid: action.sid, error: `切换模型失败：${errorMessage(error)}` }));
         }
         return;
       }
@@ -965,12 +1056,12 @@ export class PiFeishuGateway {
     }
   }
 
-  private async showModelPage(chat: ChatState, update: (card: Card) => Promise<void>, page: number): Promise<void> {
+  private async showModelPage(chat: ChatState, update: (card: Card) => Promise<void>, page: number, sid?: string, query?: string): Promise<void> {
     try {
       const models = await this.loadModels(chat);
-      await update(this.modelsCard(chat, models, page));
+      await update(this.modelsCard(chat, query ? filterModels(models, query) : models, page, { sid, query, filterLabel: query ? `“${query}”` : undefined }));
     } catch (error) {
-      await update(this.modelsCard(chat, [], page, { error: `无法获取模型列表：${errorMessage(error)}` }));
+      await update(this.modelsCard(chat, [], page, { sid, error: `无法获取模型列表：${errorMessage(error)}` }));
     }
   }
 
@@ -1045,11 +1136,32 @@ export class PiFeishuGateway {
     this.configStore.save();
   }
 
+  private async controlCard(chat: ChatState, request: ControlRequest): Promise<Card> {
+    try {
+      const active = getActiveSession(chat) ?? this.manager.createSession(chat.chatId, { preservePending: true });
+      if (request.change === "reload") this.modelCache = null;
+      const data = await this.manager.controls(chat.chatId, active.id, request);
+      const presenter = this.activePresenters.get(active.id);
+      const queued = presenter && this.queuedReactions.get(presenter);
+      if (queued && data.cleared) {
+        // Pi consumes each queue from the front. The removed entries are the remaining tail.
+        for (const key of ["steer", "followUp"] as const) {
+          const count = data.cleared[key];
+          if (count) await Promise.all(queued[key].splice(-count).map(r => r.finish("aborted")));
+        }
+      }
+      return buildControlCard(active, request, data);
+    } catch (error) {
+      return this.mainCard(chat, { error: `Pi 操作失败：${errorMessage(error)}` });
+    }
+  }
+
   private async loadModels(chat: ChatState): Promise<RpcModel[]> {
-    if (this.modelCache && this.now() - this.modelCache.at < this.modelCacheTtlMs) return this.modelCache.models;
     const active = getActiveSession(chat);
+    const key = JSON.stringify([chat.chatId, active?.id, active?.cwd ?? chat.lastCwd]);
+    if (this.modelCache?.key === key && this.now() - this.modelCache.at < this.modelCacheTtlMs) return this.modelCache.models;
     const models = await this.manager.listModels(chat.chatId, active?.id);
-    this.modelCache = { at: this.now(), models };
+    this.modelCache = { key, at: this.now(), models };
     return models;
   }
 
@@ -1105,11 +1217,13 @@ export class PiFeishuGateway {
     });
   }
 
-  private modelsCard(chat: ChatState, models: RpcModel[], page: number, options: { banner?: string; error?: string; filterLabel?: string } = {}): Card {
+  private modelsCard(chat: ChatState, models: RpcModel[], page: number, options: { banner?: string; error?: string; filterLabel?: string; sid?: string; query?: string } = {}): Card {
     return buildModelsCard(chat, models, page, {
       defaultModel: this.config.defaultModel,
       ...(options.banner ? { banner: options.banner } : {}),
       ...(options.error ? { error: options.error } : {}),
+      sid: options.sid,
+      query: options.query,
       ...(options.filterLabel ? { filterLabel: options.filterLabel } : {}),
     });
   }
