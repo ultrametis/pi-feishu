@@ -1,6 +1,6 @@
 {
   "name": "pi-feishu-gateway",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "把 Pi 编程智能体接入飞书的机器人网关：一条链接创建机器人、交互式卡片菜单、多会话、流式输出、工作目录与默认模型管理；同时可作为 Pi 扩展通过 /feishu 管理。",
   "type": "module",
   "license": "MIT",
