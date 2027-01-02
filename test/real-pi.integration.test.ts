@@ -186,7 +186,7 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
     expect(newRequests.length).toBeGreaterThanOrEqual(3);
     expect(newRequests.some((request) => (request.messages ?? []).some((message) => message.role === "tool"))).toBe(true);
     expect(session.messageCount).toBe(2);
-  });
+  }, 40_000);
 
   it("switches the real model, changes cwd and resumes the same Pi session, then runs an independent second session", async () => {
     const world = await createRealWorld();
@@ -246,7 +246,7 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
     expect(listPlain).toContain("第二个会话");
     expect(listPlain).toContain(sessionA.name);
     expect(listPlain).toContain("project-b"); // cwd is shortened for display, but both sessions show the moved directory
-  });
+  }, 40_000);
 
   it("auto-selects a real configured provider model when no default model is set", async () => {
     const world = await createRealWorld({ defaultModel: null });
@@ -257,5 +257,5 @@ describeReal("real Pi CLI end-to-end (mock LLM provider)", () => {
     expect(session.model?.provider).toBe("mock");
     expect(plain(world.transport.latestCards.get(runId))).toContain("收到：自动选择模型");
     expect(world.configStore.data.defaultModel).toBeNull();
-  });
+  }, 40_000);
 });

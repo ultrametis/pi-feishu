@@ -63,7 +63,7 @@ pi-feishu setup --name "Pi 助手" --open
 - 写入 `~/.pi/feishu/config.json`（权限 0600）；
 - 打印机器人对话链接 `https://applink.feishu.cn/client/bot/open?appId=...`。
 
-链接 **10 分钟内有效且只能使用一次**；过期或拒绝授权时重新运行 `pi-feishu setup` 即可（已存在的配置不会被覆盖，需覆盖请加 `--force`）。
+链接只能使用一次，有效期以终端显示的 `expireIn` 为准（飞书接口当前通常返回约 60 分钟，早期文档写的是 10 分钟）；过期或拒绝授权时重新运行 `pi-feishu setup` 即可（已存在的配置不会被覆盖，需覆盖请加 `--force`）。
 
 常用参数：
 
