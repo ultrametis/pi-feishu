@@ -48,6 +48,11 @@ export interface FeishuTransport {
   updateCard(messageId: string, card: Card): Promise<void>;
   sendMarkdown(chatId: string, markdown: string, replyTo?: string): Promise<SendResult>;
   downloadImage?(fileKey: string): Promise<{ data: Buffer; mimeType: string }>;
+  /** Add an emoji reaction to a message (e.g. Typing while working); returns Feishu's reaction_id. */
+  addReaction?(messageId: string, emojiType: string): Promise<string>;
+  removeReaction?(messageId: string, reactionId: string): Promise<void>;
+  /** Fallback used when the reaction id was not captured (returns whether a matching bot reaction was removed). */
+  removeReactionByEmoji?(messageId: string, emojiType: string): Promise<boolean>;
   onMessage(handler: (message: IncomingMessage) => void): void;
   onCardAction(handler: (event: IncomingCardAction) => void): void;
   onBotAdded(handler: (event: IncomingBotAdded) => void): void;

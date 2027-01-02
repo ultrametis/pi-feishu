@@ -25,6 +25,13 @@ export interface RecordedMarkdown {
   replyTo?: string;
 }
 
+export interface RecordedReactionEvent {
+  type: "add" | "remove" | "remove_by_emoji";
+  messageId: string;
+  emojiType: string;
+  reactionId?: string;
+}
+
 export interface FakeTransportOptions {
   botName?: string;
   failCardSends?: number;
@@ -40,7 +47,13 @@ export class FakeTransport implements FeishuTransport {
   markdowns: RecordedMarkdown[] = [];
   latestCards = new Map<string, Card>();
   images = new Map<string, Buffer>();
+  reactions = new Map<string, { reactionId: string; messageId: string; emojiType: string }>();
+  reactionEvents: RecordedReactionEvent[] = [];
+  timeline: Array<Record<string, unknown>> = [];
   failCardSends: number;
+  failAddReactions = 0;
+  /** Optional gate to simulate a slow addReaction API call. */
+  reactionGate?: Promise<void>;
   onSendCard?: (card: Card) => void;
   private messageHandler?: (message: IncomingMessage) => void;
   private actionHandler?: (event: IncomingCardAction) => void;
@@ -71,6 +84,7 @@ export class FakeTransport implements FeishuTransport {
     const record: RecordedCard = { messageId, chatId, card, ...(replyTo ? { replyTo } : {}) };
     this.cards.push(record);
     this.latestCards.set(messageId, card);
+    this.timeline.push({ kind: "send_card", messageId, chatId, replyTo });
     this.onSendCard?.(card);
     return { messageId };
   }
@@ -78,12 +92,48 @@ export class FakeTransport implements FeishuTransport {
   async updateCard(messageId: string, card: Card): Promise<void> {
     this.updates.push({ messageId, card });
     this.latestCards.set(messageId, card);
+    this.timeline.push({ kind: "update_card", messageId, title: cardTitle(card) });
   }
 
   async sendMarkdown(chatId: string, markdown: string, replyTo?: string): Promise<SendResult> {
     const messageId = `om_md_${++this.seq}`;
     this.markdowns.push({ chatId, markdown, ...(replyTo ? { replyTo } : {}) });
+    this.timeline.push({ kind: "send_markdown", messageId, chatId, replyTo });
     return { messageId };
+  }
+
+  async addReaction(messageId: string, emojiType: string): Promise<string> {
+    if (this.failAddReactions > 0) {
+      this.failAddReactions -= 1;
+      throw new Error("模拟添加表情失败");
+    }
+    if (this.reactionGate) await this.reactionGate;
+    const reactionId = `rx_${++this.seq}`;
+    this.reactions.set(reactionId, { reactionId, messageId, emojiType });
+    this.reactionEvents.push({ type: "add", messageId, emojiType, reactionId });
+    this.timeline.push({ kind: "add_reaction", messageId, emojiType, reactionId });
+    return reactionId;
+  }
+
+  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+    const existing = this.reactions.get(reactionId);
+    if (!existing || existing.messageId !== messageId) throw new Error(`reaction not found: ${reactionId}`);
+    this.reactions.delete(reactionId);
+    this.reactionEvents.push({ type: "remove", messageId, emojiType: existing.emojiType, reactionId });
+    this.timeline.push({ kind: "remove_reaction", messageId, emojiType: existing.emojiType, reactionId });
+  }
+
+  async removeReactionByEmoji(messageId: string, emojiType: string): Promise<boolean> {
+    const entry = [...this.reactions.values()].find((item) => item.messageId === messageId && item.emojiType === emojiType);
+    if (!entry) return false;
+    this.reactions.delete(entry.reactionId);
+    this.reactionEvents.push({ type: "remove_by_emoji", messageId, emojiType, reactionId: entry.reactionId });
+    this.timeline.push({ kind: "remove_reaction", messageId, emojiType, reactionId: entry.reactionId });
+    return true;
+  }
+
+  activeEmojis(messageId: string): string[] {
+    return [...this.reactions.values()].filter((item) => item.messageId === messageId).map((item) => item.emojiType);
   }
 
   async downloadImage(fileKey: string): Promise<{ data: Buffer; mimeType: string }> {

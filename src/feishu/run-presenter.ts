@@ -35,6 +35,8 @@ export class RunCardPresenter {
   private readonly answerLimit: number;
   private latest: RunSnapshot | null = null;
   private finished = false;
+  private settledSnapshot: RunSnapshot | null = null;
+  private readonly settledHooks: Array<(snapshot: RunSnapshot) => void | Promise<void>> = [];
 
   constructor(private readonly options: RunCardPresenterOptions) {
     this.now = options.now ?? Date.now;
@@ -66,24 +68,49 @@ export class RunCardPresenter {
     this.stream.update(this.render(snapshot, false));
   }
 
+  /**
+   * Register cleanup that runs only after the final card (and any overflow messages)
+   * has been delivered. If the run is already finished, the hook fires immediately.
+   * Follow-up messages use this to keep their Typing reaction until the run settles.
+   */
+  onSettled(hook: (snapshot: RunSnapshot) => void | Promise<void>): void {
+    if (this.settledSnapshot) {
+      void this.invokeHook(hook, this.settledSnapshot);
+      return;
+    }
+    this.settledHooks.push(hook);
+  }
+
+  private async invokeHook(hook: (snapshot: RunSnapshot) => void | Promise<void>, snapshot: RunSnapshot): Promise<void> {
+    try {
+      await hook(snapshot);
+    } catch (error) {
+      this.options.logger.warn(`运行完成回调失败：${errorMessage(error)}`);
+    }
+  }
+
   async finish(snapshot: RunSnapshot): Promise<void> {
     if (this.finished) return;
     this.finished = true;
     this.latest = snapshot;
     const split = splitAnswerForCard(snapshot.answer ?? "", this.answerLimit);
     await this.stream.finish(this.render(snapshot, true));
-    if (!split.truncated || !split.tail) return;
-    try {
-      await this.options.transport.sendMarkdown(this.options.chatId, split.tail);
-    } catch (firstError) {
-      this.options.logger.warn(`发送长回复续篇失败，准备重试：${errorMessage(firstError)}`);
+    if (split.truncated && split.tail) {
       try {
-        await new Promise((resolve) => setTimeout(resolve, 400));
         await this.options.transport.sendMarkdown(this.options.chatId, split.tail);
-      } catch (secondError) {
-        this.options.logger.error(`发送长回复续篇失败：${errorMessage(secondError)}。仍有 ${split.tail.length} 字未送达。`);
+      } catch (firstError) {
+        this.options.logger.warn(`发送长回复续篇失败，准备重试：${errorMessage(firstError)}`);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          await this.options.transport.sendMarkdown(this.options.chatId, split.tail);
+        } catch (secondError) {
+          this.options.logger.error(`发送长回复续篇失败：${errorMessage(secondError)}。仍有 ${split.tail.length} 字未送达。`);
+        }
       }
     }
+    this.settledSnapshot = snapshot;
+    const hooks = this.settledHooks.splice(0);
+    for (const hook of hooks) await this.invokeHook(hook, snapshot);
   }
 
   async fail(error: unknown): Promise<void> {

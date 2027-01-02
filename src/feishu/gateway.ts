@@ -32,6 +32,7 @@ import {
   type Card,
 } from "./cards.js";
 import { parseCommand, type ParsedCommand } from "./commands.js";
+import { BusyReaction } from "./reactions.js";
 import { RunCardPresenter } from "./run-presenter.js";
 import type {
   FeishuTransport,
@@ -73,6 +74,7 @@ export class PiFeishuGateway {
   private readonly tails = new Map<string, Promise<void>>();
   private readonly backgroundTasks = new Set<Promise<void>>();
   private readonly seenMessages = new Map<string, number>();
+  private readonly activePresenters = new Map<string, RunCardPresenter>();
   private modelCache: { at: number; models: RpcModel[] } | null = null;
   private started = false;
   private stopped = false;
@@ -192,7 +194,9 @@ export class PiFeishuGateway {
       });
       return;
     }
-    this.enqueue(message.chatId, () => this.handleMessage(message));
+    // Hermes-style processing feedback: react Typing on the inbound message right away.
+    const reaction = message.messageId ? new BusyReaction(this.transport, message.messageId, this.logger, this.config.reactions) : null;
+    this.enqueue(message.chatId, () => this.handleMessage(message, reaction));
   }
 
   private onCardAction(event: IncomingCardAction): void {
@@ -262,44 +266,55 @@ export class PiFeishuGateway {
   // Incoming text messages
   // ---------------------------------------------------------------------------
 
-  private async handleMessage(message: IncomingMessage): Promise<void> {
-    const text = (message.content ?? "").trim();
-    const chat = this.manager.ensureChat(message.chatId, message.chatType);
-    const pending = getValidPending(chat, this.now());
+  private async handleMessage(message: IncomingMessage, reaction: BusyReaction | null): Promise<void> {
+    try {
+      const text = (message.content ?? "").trim();
+      const chat = this.manager.ensureChat(message.chatId, message.chatType);
+      const pending = getValidPending(chat, this.now());
 
-    if (pending && pending.operatorId === message.senderId && text) {
-      const parsed = parseCommand(text);
-      if (parsed?.name === "cancel") {
+      if (pending && pending.operatorId === message.senderId && text) {
+        const parsed = parseCommand(text);
+        if (parsed?.name === "cancel") {
+          delete chat.pending;
+          this.stateStore.save();
+          await this.replyMain(message, chat, { banner: "已取消等待输入。" });
+          await reaction?.finish("done");
+          return;
+        }
+        if (!parsed) {
+          await this.applyPendingInput(message, chat, pending, text);
+          await reaction?.finish("done");
+          return;
+        }
+        // Any other built-in command abandons the pending prompt and runs normally.
         delete chat.pending;
         this.stateStore.save();
-        await this.replyMain(message, chat, { banner: "已取消等待输入。" });
+      }
+
+      const command = parseCommand(text);
+      if (command) {
+        await this.executeCommand(message, chat, command);
+        await reaction?.finish("done");
         return;
       }
-      if (!parsed) {
-        await this.applyPendingInput(message, chat, pending, text);
+
+      const hasImages = message.resources.some((resource) => resource.type === "image");
+      if (!text && !hasImages) {
+        if (message.resources.length > 0) {
+          await this.replyMain(message, chat, { error: `暂不支持这种消息类型（${message.resources.map((r) => r.type).join("、")}），请发送文字或图片。` });
+        } else {
+          await this.replyMain(message, chat);
+        }
+        await reaction?.finish("done");
         return;
       }
-      // Any other built-in command abandons the pending prompt and runs normally.
-      delete chat.pending;
-      this.stateStore.save();
-    }
 
-    const command = parseCommand(text);
-    if (command) {
-      await this.executeCommand(message, chat, command);
-      return;
+      const handedOff = await this.startPrompt(message, chat, text, reaction);
+      if (!handedOff) await reaction?.finish("done");
+    } catch (error) {
+      await reaction?.finish("error");
+      throw error;
     }
-
-    const hasImages = message.resources.some((resource) => resource.type === "image");
-    if (!text && !hasImages) {
-      if (message.resources.length > 0) {
-        await this.replyMain(message, chat, { error: `暂不支持这种消息类型（${message.resources.map((r) => r.type).join("、")}），请发送文字或图片。` });
-      } else {
-        await this.replyMain(message, chat);
-      }
-      return;
-    }
-    await this.startPrompt(message, chat, text);
   }
 
   private async applyPendingInput(message: IncomingMessage, chat: ChatState, pending: PendingInput, text: string): Promise<void> {
@@ -371,13 +386,14 @@ export class PiFeishuGateway {
     return { images, failed };
   }
 
-  private async startPrompt(message: IncomingMessage, chat: ChatState, rawText: string): Promise<void> {
+  /** Returns true when the message's Typing reaction was handed off to a run (or already settled here). */
+  private async startPrompt(message: IncomingMessage, chat: ChatState, rawText: string, reaction: BusyReaction | null): Promise<boolean> {
     const { images, failed } = await this.collectImages(message);
     if (!rawText && images.length === 0) {
       await this.replyMain(message, chat, {
         error: failed > 0 ? "图片下载失败，请重新发送图片。" : "没有收到可处理的文字或图片。",
       });
-      return;
+      return false;
     }
 
     let active = getActiveSession(chat);
@@ -391,27 +407,47 @@ export class PiFeishuGateway {
       await this.replyMain(message, chat, {
         error: `工作目录不存在：${inlineCode(active.cwd)}。请点击「工作目录」或发送 \`/cwd <路径>\` 重新设置。`,
       });
-      return;
+      return false;
     }
     const promptText = rawText || "请查看并处理这张图片。";
 
     if (this.manager.isRunning(active.id)) {
+      let followUpAccepted = false;
       try {
         await this.manager.followUp(chat.chatId, active.id, promptText, images.length > 0 ? images : undefined);
-        await this.sendMarkdown(message.chatId, `⏳ 已把这条消息加入会话「${active.name}」的后续队列，当前任务结束后会继续处理。`, message.messageId);
-        return;
+        followUpAccepted = true;
       } catch (error) {
         // The run may have settled between the check and the follow-up request.
         if (this.manager.isRunning(active.id)) {
           await this.replyMain(message, chat, { error: `加入队列失败：${errorMessage(error)}` });
-          return;
+          await reaction?.finish("error");
+          return true;
         }
+        // The run already finished: treat this message as a fresh prompt below (it keeps its Typing reaction).
+      }
+      if (followUpAccepted) {
+        const presenter = this.activePresenters.get(active.id);
+        if (presenter && reaction) {
+          // Keep Typing until the original run's final card is delivered, since this message is processed by that run.
+          presenter.onSettled((snapshot) => this.settleReaction(reaction, snapshot));
+        } else {
+          await reaction?.finish("done");
+        }
+        await this.sendMarkdown(message.chatId, `⏳ 已把这条消息加入会话「${active.name}」的后续队列，当前任务结束后会继续处理。`, message.messageId);
+        return true;
       }
     }
-    await this.beginRun(message, chat, active, promptText, images);
+    return this.beginRun(message, chat, active, promptText, images, reaction);
   }
 
-  private async beginRun(message: IncomingMessage, chat: ChatState, record: SessionRecord, promptText: string, images: ImageInput[]): Promise<void> {
+  private async beginRun(
+    message: IncomingMessage,
+    chat: ChatState,
+    record: SessionRecord,
+    promptText: string,
+    images: ImageInput[],
+    reaction: BusyReaction | null,
+  ): Promise<boolean> {
     const presenter = new RunCardPresenter({
       transport: this.transport,
       chatId: message.chatId,
@@ -427,12 +463,21 @@ export class PiFeishuGateway {
       }),
     });
 
+    if (reaction) {
+      presenter.onSettled((snapshot) => this.settleReaction(reaction, snapshot));
+    }
+    presenter.onSettled(() => {
+      if (this.activePresenters.get(record.id) === presenter) this.activePresenters.delete(record.id);
+    });
+
     try {
       await presenter.start(record.id);
     } catch (error) {
       this.logger.error(`发送任务卡片失败：${errorMessage(error)}`);
-      return;
+      await reaction?.finish("error");
+      return true;
     }
+    this.activePresenters.set(record.id, presenter);
 
     try {
       await this.manager.prompt(chat.chatId, record.id, promptText, images.length > 0 ? images : undefined, {
@@ -445,6 +490,12 @@ export class PiFeishuGateway {
       this.logger.warn(`启动 Pi 任务失败：${errorMessage(error)}`);
       await presenter.fail(error);
     }
+    return true;
+  }
+
+  private async settleReaction(reaction: BusyReaction, snapshot: RunSnapshot): Promise<void> {
+    const outcome = snapshot.phase === "error" ? "error" : snapshot.phase === "aborted" ? "aborted" : "done";
+    await reaction.finish(outcome);
   }
 
   // ---------------------------------------------------------------------------

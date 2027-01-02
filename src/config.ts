@@ -33,6 +33,8 @@ export interface PiFeishuConfig {
   streamIntervalMs: number;
   /** Whether thinking deltas are shown on the live card. */
   showThinking: boolean;
+  /** Add a Typing reaction to the user's message while it is being processed (removed on completion, CrossMark on failure). */
+  reactions: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -106,8 +108,9 @@ export function normalizeConfig(raw: unknown, defaults: { defaultCwd?: string; n
     piCommand,
     piArgs,
     maxLiveSessions: Number.isFinite(maxLiveRaw) ? Math.max(1, Math.floor(maxLiveRaw)) : 4,
-    streamIntervalMs: Number.isFinite(intervalRaw) ? Math.min(5000, Math.max(150, Math.floor(intervalRaw))) : 900,
+    streamIntervalMs: Number.isFinite(intervalRaw) ? Math.min(5000, Math.max(150, Math.floor(intervalRaw))) : 350,
     showThinking: record.showThinking === true,
+    reactions: record.reactions !== false,
     createdAt: typeof record.createdAt === "string" ? record.createdAt : now,
     updatedAt: typeof record.updatedAt === "string" ? record.updatedAt : now,
   };

@@ -52,6 +52,8 @@ export class StreamingCard {
   private lastSentAt = 0;
   private finished = false;
   private startPromise: Promise<string> | null = null;
+  private updateCount = 0;
+  private lastQueuedSerialized: string | null = null;
 
   constructor(options: StreamingCardOptions) {
     this.options = options;
@@ -67,6 +69,7 @@ export class StreamingCard {
 
   async start(initialCard: Card): Promise<string> {
     this.latest = initialCard;
+    this.lastQueuedSerialized = this.serialize(initialCard);
     this.startPromise = this.sink.send(initialCard);
     try {
       this.messageId = await this.startPromise;
@@ -78,9 +81,22 @@ export class StreamingCard {
     return this.messageId;
   }
 
-  /** Queue a new card state. Safe to call rapidly; updates are throttled. */
+  /** Serialize for change detection; falls back to null when the card is not JSON-serializable. */
+  private serialize(card: Card): string | null {
+    try {
+      return JSON.stringify(card);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Queue a new card state. Safe to call rapidly; updates are throttled and identical cards are skipped. */
   update(card: Card): void {
     if (this.finished) return;
+    const serialized = this.serialize(card);
+    // Thinking deltas or timestamp-only changes can leave the rendered card unchanged; don't spend patch quota on them.
+    if (serialized !== null && serialized === this.lastQueuedSerialized) return;
+    this.lastQueuedSerialized = serialized;
     this.latest = card;
     this.dirty = true;
     if (!this.messageId || this.timer) return;
@@ -111,6 +127,8 @@ export class StreamingCard {
     if (!this.messageId) return;
     try {
       await updateWithRetry(this.messageId, finalCard, this.options);
+      this.updateCount += 1;
+      this.logger.debug(`[stream] 卡片 ${this.messageId} 已定稿（第 ${this.updateCount} 次更新）`);
     } catch {
       // Already logged; streaming failures must never crash the gateway.
     }
@@ -134,8 +152,12 @@ export class StreamingCard {
     this.chain = this.chain.then(async () => {
       try {
         await updateWithRetry(messageId, card, this.options);
+        this.updateCount += 1;
+        this.logger.debug(`[stream] 卡片 ${messageId} 增量更新完成（第 ${this.updateCount} 次）`);
       } catch {
-        // Logged in updateWithRetry; the next event or finish() will try again.
+        // Logged in updateWithRetry; forget the queued fingerprint so a later identical state (or finish) retries.
+        this.lastQueuedSerialized = null;
+        this.dirty = true;
       } finally {
         this.flushing = false;
         this.lastSentAt = this.now();

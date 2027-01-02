@@ -172,6 +172,18 @@ export class LarkTransport implements FeishuTransport {
     return { data, mimeType: detectImageMime(data) };
   }
 
+  async addReaction(messageId: string, emojiType: string): Promise<string> {
+    return this.channel.addReaction(messageId, emojiType);
+  }
+
+  async removeReaction(messageId: string, reactionId: string): Promise<void> {
+    await this.channel.removeReaction(messageId, reactionId);
+  }
+
+  async removeReactionByEmoji(messageId: string, emojiType: string): Promise<boolean> {
+    return this.channel.removeReactionByEmoji(messageId, emojiType);
+  }
+
   onMessage(handler: (message: IncomingMessage) => void): void {
     this.handlers.message = handler;
   }
